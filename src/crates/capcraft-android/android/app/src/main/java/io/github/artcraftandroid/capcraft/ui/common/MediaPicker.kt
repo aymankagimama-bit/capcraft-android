@@ -115,7 +115,10 @@ private class Item(val uri: Uri, val video: Boolean, val durationMs: Long, val b
 /** An album: its id (null for all of them), name, how many it holds, and its newest item. */
 private class Album(val id: Long?, val name: String, val count: Int, val cover: Item)
 
-private val thumbs = object : LruCache<String, Bitmap>(48 * 1024 * 1024) {
+/** Android 9's picker loops over photos and videos once each; 32 MB at most keeps low-RAM phones safe. */
+private val thumbs = object : LruCache<String, Bitmap>(
+    (Runtime.getRuntime().maxMemory() / 8).coerceIn(8L shl 20, 32L shl 20).toInt(),
+) {
     override fun sizeOf(key: String, value: Bitmap) = value.byteCount
 }
 
@@ -147,6 +150,9 @@ private fun limited(context: Context): Boolean {
 
 /** The phone's videos and pictures, newest first. */
 private fun loadMedia(context: Context): List<Item> {
+    // The combined Files table only knows DURATION and the bucket columns from Android 10 on;
+    // Android 9 keeps them on the Video and Image collections, so read those and merge by date.
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return loadMediaLegacy(context)
     val out = ArrayList<Item>()
     val projection = arrayOf(
         MediaStore.Files.FileColumns._ID,
@@ -187,6 +193,78 @@ private fun loadMedia(context: Context): List<Item> {
         }
     }
     return out
+}
+
+/** Android 8–9: videos and photos from their own MediaStore collections, newest first. */
+private fun loadMediaLegacy(context: Context): List<Item> {
+    val found = ArrayList<Pair<Long, Item>>()
+    val resolver = context.contentResolver
+    fun add(uri: Uri, video: Boolean, durationMs: Long, bucketId: Long, bucket: String, added: Long) {
+        found.add(added to Item(uri, video, durationMs, bucketId, bucket))
+    }
+    runCatching {
+        val projection = arrayOf(
+            MediaStore.Video.VideoColumns._ID,
+            MediaStore.Video.VideoColumns.DURATION,
+            MediaStore.Video.VideoColumns.BUCKET_ID,
+            MediaStore.Video.VideoColumns.BUCKET_DISPLAY_NAME,
+            MediaStore.Video.VideoColumns.DATE_ADDED,
+        )
+        resolver.query(
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            null,
+            null,
+            "${MediaStore.Video.VideoColumns.DATE_ADDED} DESC",
+        )?.use { c ->
+            val id = c.getColumnIndexOrThrow(MediaStore.Video.VideoColumns._ID)
+            val duration = c.getColumnIndexOrThrow(MediaStore.Video.VideoColumns.DURATION)
+            val bucketId = c.getColumnIndexOrThrow(MediaStore.Video.VideoColumns.BUCKET_ID)
+            val bucket = c.getColumnIndexOrThrow(MediaStore.Video.VideoColumns.BUCKET_DISPLAY_NAME)
+            val added = c.getColumnIndexOrThrow(MediaStore.Video.VideoColumns.DATE_ADDED)
+            while (c.moveToNext()) {
+                add(
+                    ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, c.getLong(id)),
+                    true,
+                    if (c.isNull(duration)) 0L else c.getLong(duration),
+                    if (c.isNull(bucketId)) 0L else c.getLong(bucketId),
+                    c.getString(bucket) ?: "",
+                    c.getLong(added),
+                )
+            }
+        }
+    }
+    runCatching {
+        val projection = arrayOf(
+            MediaStore.Images.ImageColumns._ID,
+            MediaStore.Images.ImageColumns.BUCKET_ID,
+            MediaStore.Images.ImageColumns.BUCKET_DISPLAY_NAME,
+            MediaStore.Images.ImageColumns.DATE_ADDED,
+        )
+        resolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            null,
+            null,
+            "${MediaStore.Images.ImageColumns.DATE_ADDED} DESC",
+        )?.use { c ->
+            val id = c.getColumnIndexOrThrow(MediaStore.Images.ImageColumns._ID)
+            val bucketId = c.getColumnIndexOrThrow(MediaStore.Images.ImageColumns.BUCKET_ID)
+            val bucket = c.getColumnIndexOrThrow(MediaStore.Images.ImageColumns.BUCKET_DISPLAY_NAME)
+            val added = c.getColumnIndexOrThrow(MediaStore.Images.ImageColumns.DATE_ADDED)
+            while (c.moveToNext()) {
+                add(
+                    ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, c.getLong(id)),
+                    false,
+                    0L,
+                    if (c.isNull(bucketId)) 0L else c.getLong(bucketId),
+                    c.getString(bucket) ?: "",
+                    c.getLong(added),
+                )
+            }
+        }
+    }
+    return found.sortedByDescending { it.first }.map { it.second }
 }
 
 /** A length as the reference shows it on a tile: minutes and seconds, a part second counted whole. */
@@ -469,7 +547,7 @@ private fun MediaPreview(item: Item, place: Int, multiple: Boolean, onClose: () 
     val context = LocalContext.current
     androidx.activity.compose.BackHandler(onBack = onClose)
     val picture by produceState<android.graphics.Bitmap?>(null, item.uri) {
-        value = withContext(Dispatchers.IO) { runCatching { context.contentResolver.loadThumbnail(item.uri, Size(1080, 1920), null) }.getOrNull() }
+        value = withContext(Dispatchers.IO) { loadItemBitmap(context, item, 1080, 1920) }
     }
     Box(Modifier.fillMaxSize().background(Color.Black).clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {}) {
         if (item.video) {
@@ -518,7 +596,7 @@ private fun Thumb(item: Item, modifier: Modifier) {
     val picture by produceState(thumbs.get(key), key) {
         if (value == null) {
             value = withContext(Dispatchers.IO) {
-                runCatching { context.contentResolver.loadThumbnail(item.uri, Size(240, 240), null) }.getOrNull()?.also { thumbs.put(key, it) }
+                loadItemBitmap(context, item, 240, 240)?.also { thumbs.put(key, it) }
             }
         }
     }
@@ -553,3 +631,50 @@ private fun AlbumList(items: List<Item>, current: Long?, onChoose: (Long?) -> Un
         }
     }
 }
+
+/** Loads a thumbnail or preview bitmap; Android 9 has no ContentResolver.loadThumbnail. */
+private fun loadItemBitmap(context: Context, item: Item, width: Int, height: Int): Bitmap? = runCatching {
+    val resolver = context.contentResolver
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        return@runCatching resolver.loadThumbnail(item.uri, Size(width, height), null)
+    }
+    if (item.video) {
+        val id = ContentUris.parseId(item.uri)
+        @Suppress("DEPRECATION")
+        return@runCatching (MediaStore.Video.Thumbnails.getThumbnail(resolver, id, MediaStore.Video.Thumbnails.MINI_KIND, null)
+            ?: videoFrame(context, item.uri))
+    }
+    val thumbnail = if (width <= 240) {
+        val id = ContentUris.parseId(item.uri)
+        @Suppress("DEPRECATION")
+        MediaStore.Images.Thumbnails.getThumbnail(resolver, id, MediaStore.Images.Thumbnails.MINI_KIND, null)
+    } else {
+        null
+    }
+    thumbnail ?: decodeSampled(context, item.uri, width, height)
+}.getOrNull()
+
+/** A frame from a video the MediaStore has no thumbnail for yet. */
+private fun videoFrame(context: Context, uri: Uri): Bitmap? {
+    val retriever = android.media.MediaMetadataRetriever()
+    return try {
+        retriever.setDataSource(context, uri)
+        retriever.getFrameAtTime(-1)
+    } catch (e: Throwable) {
+        null
+    } finally {
+        runCatching { retriever.release() }
+    }
+}
+
+/** Decodes [uri] at the smallest power-of-two scale that still covers [width] × [height]. */
+private fun decodeSampled(context: Context, uri: Uri, width: Int, height: Int): Bitmap? = runCatching {
+    val resolver = context.contentResolver
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+    var sample = 1
+    while (bounds.outWidth / (sample * 2) >= width || bounds.outHeight / (sample * 2) >= height) sample *= 2
+    val options = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+    resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, options) }
+}.getOrNull()

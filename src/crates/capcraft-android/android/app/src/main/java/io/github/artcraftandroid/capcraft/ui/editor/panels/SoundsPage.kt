@@ -378,6 +378,27 @@ private fun ShelfTile(label: String, icon: androidx.compose.ui.graphics.vector.I
     }
 }
 
+/** A sound's cover: MediaStore's thumbnail on Android 10+, its embedded album art on Android 9. */
+private fun soundCover(context: Context, uri: Uri): Bitmap? = runCatching {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        return@runCatching context.contentResolver.loadThumbnail(uri, Size(120, 120), null)
+    }
+    val retriever = android.media.MediaMetadataRetriever()
+    try {
+        retriever.setDataSource(context, uri)
+        val art = retriever.embeddedPicture ?: return@runCatching null
+        if (art.isEmpty()) return@runCatching null
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(art, 0, art.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= 120 && bounds.outHeight / (sample * 2) >= 120) sample *= 2
+        val options = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        android.graphics.BitmapFactory.decodeByteArray(art, 0, art.size, options)
+    } finally {
+        runCatching { retriever.release() }
+    }
+}.getOrNull()
+
 /** A sound in a list: its cover, name, length and maker; while it plays, its bookmark and + to use it. */
 @Composable
 private fun SoundRow(
@@ -392,7 +413,7 @@ private fun SoundRow(
 ) {
     val context = LocalContext.current
     val cover by produceState<Bitmap?>(null, s.uri) {
-        value = withContext(Dispatchers.IO) { runCatching { context.contentResolver.loadThumbnail(s.uri, Size(120, 120), null) }.getOrNull() }
+        value = withContext(Dispatchers.IO) { soundCover(context, s.uri) }
     }
     Column(Modifier.fillMaxWidth().background(if (playing) Color(0xFF1E1E1E) else Color.Transparent)) {
         Row(

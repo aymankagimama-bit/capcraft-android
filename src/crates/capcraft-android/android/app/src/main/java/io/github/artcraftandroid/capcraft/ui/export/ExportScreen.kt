@@ -97,10 +97,13 @@ fun ExportScreen(vm: EditorViewModel, onClose: () -> Unit, onHome: () -> Unit) {
     var progress by remember { mutableFloatStateOf(0f) }
     // a new try after a failure starts the export again
     var attempt by remember { mutableIntStateOf(0) }
-    // the notification an export in the background shows its progress in; asked for once
+    // the permission prompt's answer; changing it restarts the export effect below
+    var permissionAnswered by remember { mutableIntStateOf(0) }
     val notify = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
-    ) {}
+    ) { permissionAnswered++ }
+    // the attempt whose permission prompt has been shown; a retry asks again
+    var askedFor by remember { mutableIntStateOf(-1) }
 
     BackHandler {
         if (stage is Stage.Running) {
@@ -109,12 +112,22 @@ fun ExportScreen(vm: EditorViewModel, onClose: () -> Unit, onHome: () -> Unit) {
         onClose()
     }
 
-    LaunchedEffect(attempt) {
-        if (android.os.Build.VERSION.SDK_INT >= 33 &&
-            androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            runCatching { notify.launch(android.Manifest.permission.POST_NOTIFICATIONS) }
+    LaunchedEffect(attempt, permissionAnswered) {
+        // Android 13+ asks for the export notification; Android 9 and below need write access to
+        // put the finished file in Movies/Pictures. Wait for the answer either way, so a quick
+        // photo export is not saved before the permission is granted.
+        val needed = when {
+            android.os.Build.VERSION.SDK_INT >= 33 &&
+                androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED -> android.Manifest.permission.POST_NOTIFICATIONS
+            android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q &&
+                androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED -> android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+            else -> null
+        }
+        if (needed != null && askedFor != attempt) {
+            askedFor = attempt
+            if (runCatching { notify.launch(needed) }.isSuccess) return@LaunchedEffect
         }
         val s = vm.session ?: return@LaunchedEffect
         val t = vm.timeline ?: return@LaunchedEffect
@@ -330,61 +343,117 @@ private fun open(context: Context, uri: Uri, gif: Boolean, photo: Boolean = fals
     }
 }
 
+/** Android 9 and below need write access to the phone's public storage for exports. */
+private fun canWriteLegacy(context: Context): Boolean =
+    android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q ||
+        androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+        android.content.pm.PackageManager.PERMISSION_GRANTED
+
+/** Android 9 and below: the app's folder under the phone's public Pictures, Movies, and so on. */
+@Suppress("DEPRECATION")
+private fun legacyDir(type: String): File =
+    File(Environment.getExternalStoragePublicDirectory(type), "CapCraft").apply { mkdirs() }
+
+/** Android 9 and below: adds a file written to public storage to the MediaStore so galleries see it. */
+private fun indexLegacy(context: Context, file: File, mime: String, collection: Uri): Uri? {
+    val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+        put(MediaStore.MediaColumns.MIME_TYPE, mime)
+        @Suppress("DEPRECATION")
+        put(MediaStore.MediaColumns.DATA, file.absolutePath)
+        put(MediaStore.MediaColumns.SIZE, file.length())
+        put(MediaStore.MediaColumns.DATE_MODIFIED, file.lastModified() / 1000)
+    }
+    val uri = runCatching { context.contentResolver.insert(collection, values) }.getOrNull()
+    if (uri == null) {
+        // A gallery that refused the row still finds the file once the media scanner walks it.
+        runCatching {
+            android.media.MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf(mime), null)
+        }
+    }
+    return uri
+}
+
 /** Saves a still as a JPEG in Pictures/CapCraft. */
 private fun publishPhoto(context: Context, picture: Bitmap): Uri? = runCatching {
+    if (!canWriteLegacy(context)) return@runCatching null
     val name = "CapCraft_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg"
-    val values = ContentValues().apply {
-        put(MediaStore.Images.Media.DISPLAY_NAME, name)
-        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-        put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/CapCraft")
-        put(MediaStore.Images.Media.IS_PENDING, 1)
-    }
     val resolver = context.contentResolver
-    val uri = resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
-        ?: return@runCatching null
-    resolver.openOutputStream(uri)?.use { out -> picture.compress(Bitmap.CompressFormat.JPEG, 95, out) }
-    values.clear()
-    values.put(MediaStore.Images.Media.IS_PENDING, 0)
-    resolver.update(uri, values, null, null)
-    uri
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/CapCraft")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
+            ?: return@runCatching null
+        resolver.openOutputStream(uri)?.use { out -> picture.compress(Bitmap.CompressFormat.JPEG, 95, out) }
+        values.clear()
+        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+        uri
+    } else {
+        val dest = File(legacyDir(Environment.DIRECTORY_PICTURES), name)
+        dest.outputStream().use { out -> picture.compress(Bitmap.CompressFormat.JPEG, 95, out) }
+        indexLegacy(context, dest, "image/jpeg", MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+    }
 }.getOrNull()
 
 /** Copies a finished GIF into Pictures/CapCraft and deletes the cache copy. */
 private fun publishGif(context: Context, file: File): Uri? = runCatching {
-    val values = ContentValues().apply {
-        put(MediaStore.Images.Media.DISPLAY_NAME, file.name)
-        put(MediaStore.Images.Media.MIME_TYPE, "image/gif")
-        put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/CapCraft")
-        put(MediaStore.Images.Media.IS_PENDING, 1)
-    }
+    if (!canWriteLegacy(context)) return@runCatching null
     val resolver = context.contentResolver
-    val uri = resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
-        ?: return@runCatching null
-    resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out, 1 shl 16) } }
-    values.clear()
-    values.put(MediaStore.Images.Media.IS_PENDING, 0)
-    resolver.update(uri, values, null, null)
-    file.delete()
-    uri
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, file.name)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/gif")
+            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/CapCraft")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
+            ?: return@runCatching null
+        resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out, 1 shl 16) } }
+        values.clear()
+        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+        file.delete()
+        uri
+    } else {
+        val dest = File(legacyDir(Environment.DIRECTORY_PICTURES), file.name)
+        file.inputStream().use { input -> dest.outputStream().use { out -> input.copyTo(out, 1 shl 16) } }
+        val uri = indexLegacy(context, dest, "image/gif", MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+        file.delete()
+        uri
+    }
 }.getOrNull()
 
 /** Copies the finished file into Movies/CapCraft and deletes the cache copy. */
 private fun publish(context: Context, file: File): Uri? = runCatching {
-    val values = ContentValues().apply {
-        put(MediaStore.Video.Media.DISPLAY_NAME, file.name)
-        put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-        put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/CapCraft")
-        put(MediaStore.Video.Media.IS_PENDING, 1)
-    }
+    if (!canWriteLegacy(context)) return@runCatching null
     val resolver = context.contentResolver
-    val uri = resolver.insert(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
-        ?: return@runCatching null
-    resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out, 1 shl 16) } }
-    values.clear()
-    values.put(MediaStore.Video.Media.IS_PENDING, 0)
-    resolver.update(uri, values, null, null)
-    file.delete()
-    uri
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, file.name)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/CapCraft")
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
+            ?: return@runCatching null
+        resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out, 1 shl 16) } }
+        values.clear()
+        values.put(MediaStore.Video.Media.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+        file.delete()
+        uri
+    } else {
+        val dest = File(legacyDir(Environment.DIRECTORY_MOVIES), file.name)
+        file.inputStream().use { input -> dest.outputStream().use { out -> input.copyTo(out, 1 shl 16) } }
+        val uri = indexLegacy(context, dest, "video/mp4", MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+        file.delete()
+        uri
+    }
 }.getOrNull()
 
 private fun share(context: Context, uri: Uri) {
