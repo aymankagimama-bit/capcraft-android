@@ -17,6 +17,13 @@ object Threads {
 
     /** Timeline filmstrips, waveforms and covers. */
     val thumbnails: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(2)
+
+    /**
+     * The timeline's own filmstrips and waveforms: one at a time, apart from [thumbnails], so a
+     * long strip never queues the pickers and model work behind it and never pulls more than one
+     * extra decode away from playback.
+     */
+    val timeline: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1)
 }
 
 /** A message for the user from anything the engine (or the system) threw. */

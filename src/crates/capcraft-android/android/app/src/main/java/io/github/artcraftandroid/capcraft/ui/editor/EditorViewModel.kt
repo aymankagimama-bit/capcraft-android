@@ -169,6 +169,9 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
     @Volatile var lastFrame: android.graphics.Bitmap? = null
 
     private var saveJob: Job? = null
+    private var seekJob: Job? = null
+    private var startJob: Job? = null
+    private var playRequest = 0
 
     fun open(incoming: List<Uri>, then: String? = null) {
         if (session != null) return
@@ -541,15 +544,30 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
         val end = timeline?.durationUs ?: 0L
         if (end <= 0) return
         val from = if (playhead >= end - 30_000) 0L else playhead
-        viewModelScope.launch {
-            withContext(Threads.commands) { runCatching { play(from) } }
-            playhead = from
-            playing = true
+        seekJob?.cancel()
+        seekJob = null
+        val token = ++playRequest
+        startJob?.cancel()
+        startJob = viewModelScope.launch {
+            val result = withContext(Threads.commands) { runCatching { play(from) } }
+            if (token != playRequest) return@launch
+            result.onSuccess {
+                playhead = from
+                playing = true
+            }.onFailure {
+                playing = false
+                message = it.userMessage
+            }
         }
     }
 
     fun stop() {
         playing = false
+        playRequest++
+        startJob?.cancel()
+        startJob = null
+        seekJob?.cancel()
+        seekJob = null
         viewModelScope.launch(Threads.commands) { runCatching { pause() } }
     }
 
@@ -577,10 +595,28 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
     /** Moves the playhead (scrubbing): playback stops, the player follows. */
     fun scrub(to: Long) {
         scrubbedAt = android.os.SystemClock.uptimeMillis()
-        if (playing) stop()
+        if (playing) {
+            stop()
+        } else if (startJob?.isActive == true) {
+            // Play was still starting when the finger took the playhead: keep it paused.
+            playRequest++
+            startJob?.cancel()
+            startJob = null
+            viewModelScope.launch(Threads.commands) { runCatching { pause() } }
+        }
         val end = timeline?.durationUs ?: 0L
-        playhead = to.coerceIn(0L, end.coerceAtLeast(0L))
-        viewModelScope.launch(Threads.commands) { runCatching { seek(playhead) } }
+        val next = to.coerceIn(0L, end.coerceAtLeast(0L))
+        if (next == playhead) return
+        playhead = next
+        // One pending seek, coalesced: a drag emits a move every few milliseconds, and queueing a
+        // seek for every one of them backed up the engine's single command lane until playback
+        // and edits stalled. The audio player is paused here anyway; the debounced seek just
+        // keeps its paused clock near the playhead.
+        seekJob?.cancel()
+        seekJob = viewModelScope.launch {
+            delay(90)
+            withContext(Threads.commands) { runCatching { seek(playhead) } }
+        }
     }
 
     /** The export settings (the top bar's chip shows the resolution). */
@@ -973,6 +1009,11 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
     /** Saves now and lets the player go; a project left with nothing on it is deleted. */
     suspend fun close() {
         saveJob?.cancel()
+        playRequest++
+        startJob?.cancel()
+        startJob = null
+        seekJob?.cancel()
+        seekJob = null
         val empty = timeline?.rows?.all { it.clips.isEmpty() } ?: false
         withContext(Threads.commands) {
             runCatching { pause() }

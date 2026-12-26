@@ -87,7 +87,7 @@ const DECODE_WORKERS: usize = 2;
 ///
 /// The engine's `animate::Key` in a shape serde can read: the same three
 /// facts, with the timing function as its four control-point numbers.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct GainKey {
     /// Where in the clip, `0..=1`.
@@ -106,7 +106,7 @@ fn linear_ease() -> [f64; 4] {
 }
 
 /// One audible clip, as the window describes it.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipSpec {
     /// The media file.
@@ -147,7 +147,7 @@ pub struct ClipSpec {
 }
 
 /// The clips a stretch under sound layers mixes, and the layers.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct BusMix {
     /// Every audible clip with something inside the stretch, whole: the
@@ -158,7 +158,7 @@ pub struct BusMix {
 }
 
 /// One sound layer, as a spec carries it; see `concat_media::audio::AudioBus`.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct BusSpec {
     /// Timeline seconds.

@@ -24,6 +24,84 @@ use crate::lanes::{self, RowKind, RowView};
 use crate::library::even;
 use crate::{MobileError, Picture, context, micros, seconds};
 
+/// A picture request, and the settings it is decoded with: the prefetch
+/// behind one frame.
+struct PrefetchJob {
+    monitor: concat_host::preview::Monitor,
+    clips: Arc<Vec<ExportClip>>,
+    settings: DocumentSettings,
+    spec: FrameSpec,
+    ahead: u32,
+}
+
+/// One worker for the prefetches behind frames, with a single slot that
+/// always holds the newest request. Spawning a thread for every frame
+/// (and two decodes with it) left a scrub or an edit with a crowd of
+/// threads all decoding against the frame the app was waiting for.
+struct PrefetchLane {
+    pending: Mutex<Option<PrefetchJob>>,
+    ready: std::sync::Condvar,
+}
+
+static PREFETCH: std::sync::OnceLock<Arc<PrefetchLane>> = std::sync::OnceLock::new();
+
+fn prefetch_job(job: PrefetchJob) {
+    let lane = PREFETCH.get_or_init(|| {
+        let lane = Arc::new(PrefetchLane {
+            pending: Mutex::new(None),
+            ready: std::sync::Condvar::new(),
+        });
+        let worker = Arc::clone(&lane);
+        let _ = std::thread::Builder::new()
+            .name("capcraft-prefetch".to_owned())
+            .spawn(move || loop {
+                let job = {
+                    let mut pending = worker
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    while pending.is_none() {
+                        pending = worker
+                            .ready
+                            .wait(pending)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    pending.take()
+                };
+                if let Some(PrefetchJob {
+                    monitor,
+                    clips,
+                    settings,
+                    spec,
+                    ahead,
+                }) = job
+                {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        monitor.prefetch(clips, &settings, spec, ahead);
+                    }));
+                }
+            });
+        lane
+    });
+    let mut pending = lane
+        .pending
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *pending = Some(job);
+    lane.ready.notify_one();
+}
+
+/// Drops a prefetch that has not started yet, for a scrub: its frames are
+/// no longer the ones the playhead is heading for.
+fn drop_prefetch() {
+    if let Some(lane) = PREFETCH.get() {
+        *lane
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
 /// A painted title's block size and its centre's offset from the clip's
 /// centre, in frame pixels.
 type TitleBlock = ((u32, u32), (i32, i32));
@@ -1175,8 +1253,15 @@ impl MobileSession {
             Motion::Scrubbing => 0,
         };
         if ahead > 0 {
-            let monitor = context.monitor.clone();
-            std::thread::spawn(move || monitor.prefetch(clips, &settings, spec, ahead));
+            prefetch_job(PrefetchJob {
+                monitor: context.monitor.clone(),
+                clips,
+                settings,
+                spec,
+                ahead,
+            });
+        } else {
+            drop_prefetch();
         }
         Ok(Picture {
             width,

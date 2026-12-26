@@ -104,20 +104,52 @@ fn running() -> Option<Arc<Playback>> {
         .clone()
 }
 
+/// The last set handed to the player and the project it names: most edits
+/// move, paint or adjust a picture and leave the sound exactly as it was,
+/// and re-sending an unchanged set rebuilt the mix and swept the cache for
+/// nothing on every slider tick.
+static LAST: std::sync::OnceLock<std::sync::Mutex<Option<(PathBuf, Vec<ClipSpec>)>>> =
+    std::sync::OnceLock::new();
+
 /// Hands the session's audible clips to the player, when it is running.
 pub(crate) fn sync(session: &Session) {
-    let player = match running() {
-        Some(player) => player,
-        None => match player() {
-            Ok(player) => player,
-            Err(_) => return,
-        },
-    };
     let specs = specs(session);
     let path = PathBuf::from(session.path());
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        player.set_clips(path, specs)
-    }));
+    let player = match running() {
+        Some(player) => player,
+        None => {
+            // Nothing to hear yet, so an edit that only moves a picture
+            // never pays to open the sound device.
+            if specs.is_empty() {
+                return;
+            }
+            match player() {
+                Ok(player) => player,
+                Err(_) => return,
+            }
+        }
+    };
+    let last = LAST.get_or_init(|| std::sync::Mutex::new(None));
+    {
+        let slot = last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|(previous, clips)| previous == &path && clips == &specs)
+        {
+            return;
+        }
+    }
+    let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        player.set_clips(path.clone(), specs.clone())
+    }))
+    .is_ok();
+    if sent {
+        *last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((path, specs));
+    }
 }
 
 /// The clips a session makes audible, as the player takes them: through the
@@ -217,6 +249,11 @@ pub fn set_muted(muted: bool) {
 /// Lets the player go quiet with nothing loaded: the editor closed.
 #[uniffi::export]
 pub fn clear_playback() {
+    if let Some(last) = LAST.get() {
+        *last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
     if let Some(player) = running() {
         player.pause();
         player.set_clips(PathBuf::new(), Vec::new());

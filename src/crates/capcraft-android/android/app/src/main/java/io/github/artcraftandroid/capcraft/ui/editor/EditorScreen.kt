@@ -350,8 +350,10 @@ private fun rememberFrames(vm: EditorViewModel, width: Int, height: Int): ImageB
     val buffers = remember { FrameBuffers() }
     val meter = remember { ScrubMeter() }
     val session = vm.session
-    val revision = vm.timeline?.revision
-    LaunchedEffect(session, revision, width, height, vm.playing) {
+    // The engine reads the latest revision on every call, so an edit no longer restarts this
+    // effect: restarting dropped the still's queue mid-call and let obsolete JNA calls pile up
+    // on the preview lane behind every slider tick.
+    LaunchedEffect(session, width, height, vm.playing) {
         val s = session ?: return@LaunchedEffect
         if (vm.playing) {
             // which frame of the timeline an instant falls in, and the instant a frame is made for: a quarter of the way
@@ -412,9 +414,9 @@ private fun rememberFrames(vm: EditorViewModel, width: Int, height: Int): ImageB
                 image = b.asImageBitmap()
             }
             var rest: Job? = null
-            // every frame made is shown, and the next is made for wherever the playhead is by then:
+            // Every frame made is shown, and the next is made for wherever the playhead is by then:
             // a drag moves it faster than frames are made, and waiting for it to hold still showed few
-            snapshotFlow { vm.playhead }.conflate().collect { playhead ->
+            snapshotFlow { vm.playhead to vm.timeline?.revision }.conflate().collect { (playhead, _) ->
                 rest?.cancel()
                 // the last frame, not the black just past it, at the very end
                 val end = vm.timeline?.durationUs ?: 0L
@@ -424,8 +426,10 @@ private fun rememberFrames(vm: EditorViewModel, width: Int, height: Int): ImageB
                     show(at, Motion.SCRUBBING)
                     rest = launch {
                         delay(SCRUB_REST_MS)
-                        meter.rest(width, height)
-                        show(at, Motion.STILL)
+                        if (SystemClock.uptimeMillis() - vm.scrubbedAt >= SCRUB_REST_MS) {
+                            meter.rest(width, height)
+                            show(at, Motion.STILL)
+                        }
                     }
                 } else {
                     show(at, Motion.STILL)

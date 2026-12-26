@@ -308,7 +308,9 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
     val density = LocalDensity.current
     val dp = density.density
     val touchSlop = LocalViewConfiguration.current.touchSlop
-    val measurer = rememberTextMeasurer()
+    // A larger cache than the measurer's default eight: the ruler, every clip label and every chip
+    // are measured again on each redraw, and during playback that is every frame.
+    val measurer = rememberTextMeasurer(cacheSize = 256)
     val scope = rememberCoroutineScope()
     var zoom by remember { mutableFloatStateOf(1f) }
     var vScroll by remember { mutableFloatStateOf(0f) }
@@ -318,7 +320,6 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
     /** A clip picked up by a long press. */
     var drag by remember { mutableStateOf<Drag?>(null) }
     val haptics = LocalHapticFeedback.current
-    val thumbsVersion = Thumbs.version.intValue
 
     val mainPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(50)) { uris ->
         if (uris.isNotEmpty()) vm.addToMain(uris)
@@ -549,7 +550,9 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
                     }
                 },
         ) {
-            @Suppress("UNUSED_EXPRESSION") thumbsVersion
+            // Read in the draw scope, not during composition: a thumbnail arriving invalidates
+            // this canvas's drawing only, instead of recomposing the whole timeline.
+            @Suppress("UNUSED_EXPRESSION") Thumbs.version.intValue
             val pxPerUs = Track.DP_PER_SECOND * dp * zoom / 1_000_000f
             val layout = Layout(size.width, size.height, dp, vm.playhead, pxPerUs, vScroll.coerceAtMost(Float.MAX_VALUE), rows, openKinds(vm))
             drawRect(Palette.Timeline)
@@ -1076,13 +1079,14 @@ private fun DrawScope.drawFrames(clip: ClipView, r: Rect, layout: Layout) {
         return
     }
     val needed = ceil(r.width / tile).toInt().coerceAtLeast(1)
-    // quantised so zooming does not ask for a new strip every frame
+    // A strip is decoded in the background at one of these steps. Capping at 32 keeps a long clip
+    // from asking for sixty full decodes just to draw a row that is only a few tiles wide; the
+    // step repeats the frames it has where the clip is longer than the strip.
     val count = when {
         needed <= 4 -> needed
         needed <= 8 -> 8
         needed <= 16 -> 16
-        needed <= 32 -> 32
-        else -> 60
+        else -> 32
     }
     val from = clip.sourceStartUs
     val to = clip.sourceStartUs + (clip.durationUs * clip.speed).toLong()
