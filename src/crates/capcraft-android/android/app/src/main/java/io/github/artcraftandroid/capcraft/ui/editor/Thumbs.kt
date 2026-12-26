@@ -142,7 +142,7 @@ object Thumbs {
             key,
             wanted = { latestStrip[path] == key },
             work = {
-                if (!isActive || latestStrip[path] != key) return@start null
+                if (kotlin.coroutines.coroutineContext[Job]?.isActive != true || latestStrip[path] != key) return@start null
                 filmstrip(path, fromUs, toUs, count.toUInt(), height.toUInt()).toBitmap()
             },
             store = { bitmap ->
@@ -163,7 +163,7 @@ object Thumbs {
         start(
             key,
             work = {
-                if (!isActive) return@start null
+                if (kotlin.coroutines.coroutineContext[Job]?.isActive != true) return@start null
                 still(path, atUs, width.toUInt()).toBitmap()
             },
             store = { bitmap ->
@@ -185,7 +185,7 @@ object Thumbs {
             key,
             wanted = { latestWave[path] == key },
             work = {
-                if (!isActive || latestWave[path] != key) return@start null
+                if (kotlin.coroutines.coroutineContext[Job]?.isActive != true || latestWave[path] != key) return@start null
                 waveform(path, project, fromUs, toUs, buckets.toUInt()).toFloatArray()
             },
             store = { peaks ->
