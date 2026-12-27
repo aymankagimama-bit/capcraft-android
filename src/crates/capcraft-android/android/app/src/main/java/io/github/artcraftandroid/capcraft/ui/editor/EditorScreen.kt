@@ -331,16 +331,36 @@ private class ScrubMeter {
 }
 
 /**
- * Three bitmaps the engine draws into in turn: the one on screen, the one made ahead of it while playing, and one
- * more, so the one on screen is never written mid-frame.
+ * Bitmaps the engine draws into. The one on screen and the one shown before it (the render thread may still be
+ * reading it) are never handed out, however many frames were made and dropped; of the other two, one can hold the
+ * frame made ahead while the other is drawn into.
  */
 private class FrameBuffers {
-    private val bitmaps = arrayOfNulls<Bitmap>(3)
-    private var next = 0
-    fun take(): Bitmap? = bitmaps[next]
+    private val bitmaps = arrayOfNulls<Bitmap>(4)
+    private var slot = 0
+    private var shown: Bitmap? = null
+    private var before: Bitmap? = null
+
+    fun take(): Bitmap? {
+        repeat(bitmaps.size) {
+            slot = (slot + 1) % bitmaps.size
+            val b = bitmaps[slot]
+            if (b == null || (b !== shown && b !== before)) return b
+        }
+        return null
+    }
+
+    /** Keeps [b] in the place [take] last chose. */
     fun put(b: Bitmap) {
-        bitmaps[next] = b
-        next = (next + 1) % bitmaps.size
+        bitmaps[slot] = b
+    }
+
+    /** [b] is going on screen. */
+    fun show(b: Bitmap) {
+        if (b !== shown) {
+            before = shown
+            shown = b
+        }
     }
 }
 
@@ -370,7 +390,7 @@ private fun rememberFrames(vm: EditorViewModel, width: Int, height: Int): ImageB
             val den = (vm.timeline?.fpsDen ?: 1L).coerceAtLeast(1L)
             fun frameAt(us: Long) = us * num / (den * 1_000_000L)
             fun timeOf(frame: Long) = (4 * frame + 1) * den * 1_000_000L / (4 * num)
-            val (w, h) = capped(width, height, 720)
+            val (w, h) = capped(width, height, 540)
             suspend fun make(frame: Long): Bitmap? = withContext(Threads.preview) {
                 runCatching {
                     s.frame(timeOf(frame), w, h, Motion.PLAYING).intoBitmap(buffers.take())?.also(buffers::put)
@@ -392,6 +412,7 @@ private fun rememberFrames(vm: EditorViewModel, width: Int, height: Int): ImageB
                     if (frame == shown) continue
                     if (shown >= 0 && frame > shown + 1) skipped += frame - shown - 1
                     val b = (if (frame == readyFrame) ready else null) ?: make(frame) ?: continue
+                    buffers.show(b)
                     image = b.asImageBitmap()
                     shown = frame
                     frames++
@@ -409,8 +430,8 @@ private fun rememberFrames(vm: EditorViewModel, width: Int, height: Int): ImageB
         } else {
             suspend fun show(at: Long, motion: Motion) {
                 val started = System.nanoTime()
-                // under a finger, 540 on the short side; at rest, full size
-                val (w, h) = if (motion == Motion.SCRUBBING) capped(width, height, 540) else capped(width, height, 1080)
+                // under a finger, 360 on the short side; at rest, 720
+                val (w, h) = if (motion == Motion.SCRUBBING) capped(width, height, 360) else capped(width, height, 720)
                 suspend fun draw(): Bitmap? = withContext(Threads.preview) {
                     runCatching { s.frame(at, w, h, motion).intoBitmap(buffers.take())?.also(buffers::put) }
                         .onFailure { android.util.Log.w("CapCraft", "frame failed", it) }.getOrNull()
@@ -423,6 +444,7 @@ private fun rememberFrames(vm: EditorViewModel, width: Int, height: Int): ImageB
                 }
                 if (b == null) return
                 if (motion == Motion.SCRUBBING) meter.add(started)
+                buffers.show(b)
                 vm.lastFrame = b
                 image = b.asImageBitmap()
             }

@@ -46,7 +46,11 @@ object Thumbs {
     private val strips = object : LruCache<String, Bitmap>(stripBytes) {
         override fun sizeOf(key: String, value: Bitmap) = value.byteCount
     }
-    private val waves = object : LruCache<String, FloatArray>(256) {
+    // The size is counted in bytes (sizeOf below), so the limit must be bytes too. It was 256: a
+    // waveform of a hundred peaks is already bigger than that, so every one was evicted the moment
+    // it was stored, the next draw missed, decoded the sound again and bumped [version], and the
+    // timeline redrew in an endless loop for as long as a clip with sound was on screen.
+    private val waves = object : LruCache<String, FloatArray>(4 * 1024 * 1024) {
         override fun sizeOf(key: String, value: FloatArray) = value.size * 4
     }
 
@@ -60,6 +64,48 @@ object Thumbs {
     private const val RETRY_MS = 5_000L
 
     private val retry = Runnable { publish() }
+
+    /** The timeline draw under way, and the last one that asked for each tile strip. */
+    @Volatile private var draws = 0L
+    private val asked = ConcurrentHashMap<String, Long>()
+
+    fun beginDraw() {
+        draws++
+    }
+
+    private fun tilesKey(path: String, stepUs: Long, chunk: Long, height: Int) = "t|$path|$stepUs|$chunk|$height"
+
+    /** A cached block of [TILES] frames, [stepUs] apart, or null without starting any work. */
+    fun cachedTiles(path: String, stepUs: Long, chunk: Long, height: Int): Bitmap? =
+        strips.get(tilesKey(path, stepUs, chunk, height))
+
+    /**
+     * A block of [TILES] frames keyed by source time, so splitting, trimming and scrolling reuse it.
+     * A queued block that has scrolled out of view is dropped before it is decoded.
+     */
+    fun tiles(path: String, stepUs: Long, chunk: Long, height: Int): Bitmap? {
+        val key = tilesKey(path, stepUs, chunk, height)
+        strips.get(key)?.let { return it }
+        asked[key] = draws
+        if (isBlocked(key)) return null
+        val wanted = { draws - (asked[key] ?: 0L) <= 1L }
+        start(
+            key,
+            wanted = wanted,
+            work = {
+                if (!wanted()) return@start null
+                val from = chunk * stepUs * TILES
+                filmstrip(path, from, from + stepUs * TILES, TILES.toUInt(), height.toUInt()).toBitmap()
+            },
+            store = { bitmap ->
+                strips.put(key, bitmap)
+                publish()
+            },
+        )
+        return null
+    }
+
+    const val TILES = 8
 
     /** Coalesces a burst of finished thumbnails into one main-thread redraw. */
     private fun publish() {
@@ -105,7 +151,7 @@ object Thumbs {
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val value = work()
-                if (value != null && isActive && wanted()) {
+                if (value != null && isActive && (wanted() || key.startsWith("t|"))) {
                     forgetFailure(key)
                     store(value)
                 } else if (isActive && wanted()) {

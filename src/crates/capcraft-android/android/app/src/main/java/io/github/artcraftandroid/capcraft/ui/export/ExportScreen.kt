@@ -74,9 +74,20 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/**
+ * Where a finished export is published to the phone's gallery. It is not the screen's scope: the
+ * export keeps running with the app in the background, and if the screen is gone by the time the
+ * engine reports "done" (the system took the activity back, or the person left), a launch on the
+ * screen's scope is dropped, so the file stayed in the cache, never reached Movies, and the
+ * foreground service and its "Exporting video" notification were never stopped.
+ */
+private val publishScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 private sealed interface Stage {
     data class Running(val fraction: Float) : Stage
@@ -165,10 +176,18 @@ fun ExportScreen(vm: EditorViewModel, onClose: () -> Unit, onHome: () -> Unit) {
             }
 
             override fun onDone(path: String) {
-                scope.launch {
-                    val uri = withContext(Dispatchers.IO) { if (gif) publishGif(appContext, File(path)) else publish(appContext, File(path)) }
-                    ExportService.finish(appContext, if (gif) "Saved to Pictures" else "Saved to your device")
-                    stage = Stage.Done(uri)
+                publishScope.launch {
+                    val uri = if (gif) publishGif(appContext, File(path)) else publish(appContext, File(path))
+                    // a file that could not be put in the gallery is not "saved": say so
+                    ExportService.finish(
+                        appContext,
+                        if (uri == null) "Export could not be saved" else if (gif) "Saved to Pictures" else "Saved to your device",
+                    )
+                    withContext(Dispatchers.Main) {
+                        stage = if (uri != null) Stage.Done(uri) else Stage.Failed(
+                            "The video was made but could not be saved to your device. Check storage space and permission, then try again.",
+                        )
+                    }
                 }
             }
 
@@ -396,7 +415,7 @@ private fun publishPhoto(context: Context, picture: Bitmap): Uri? = runCatching 
     } else {
         val dest = File(legacyDir(Environment.DIRECTORY_PICTURES), name)
         dest.outputStream().use { out -> picture.compress(Bitmap.CompressFormat.JPEG, 95, out) }
-        indexLegacy(context, dest, "image/jpeg", MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+        indexLegacy(context, dest, "image/jpeg", MediaStore.Images.Media.EXTERNAL_CONTENT_URI) ?: android.net.Uri.fromFile(dest)
     }
 }.getOrNull()
 
@@ -413,7 +432,13 @@ private fun publishGif(context: Context, file: File): Uri? = runCatching {
         }
         val uri = resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
             ?: return@runCatching null
-        resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out, 1 shl 16) } }
+        try {
+            val out = resolver.openOutputStream(uri) ?: throw java.io.IOException("no output stream")
+            out.use { o -> file.inputStream().use { it.copyTo(o, 1 shl 16) } }
+        } catch (error: Throwable) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw error
+        }
         values.clear()
         values.put(MediaStore.Images.Media.IS_PENDING, 0)
         resolver.update(uri, values, null, null)
@@ -422,7 +447,7 @@ private fun publishGif(context: Context, file: File): Uri? = runCatching {
     } else {
         val dest = File(legacyDir(Environment.DIRECTORY_PICTURES), file.name)
         file.inputStream().use { input -> dest.outputStream().use { out -> input.copyTo(out, 1 shl 16) } }
-        val uri = indexLegacy(context, dest, "image/gif", MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+        val uri = indexLegacy(context, dest, "image/gif", MediaStore.Images.Media.EXTERNAL_CONTENT_URI) ?: android.net.Uri.fromFile(dest)
         file.delete()
         uri
     }
@@ -441,7 +466,14 @@ private fun publish(context: Context, file: File): Uri? = runCatching {
         }
         val uri = resolver.insert(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
             ?: return@runCatching null
-        resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out, 1 shl 16) } }
+        try {
+            val out = resolver.openOutputStream(uri) ?: throw java.io.IOException("no output stream")
+            out.use { o -> file.inputStream().use { it.copyTo(o, 1 shl 16) } }
+        } catch (error: Throwable) {
+            // no half-written, forever-pending row left in the gallery; the cache copy stays for a retry
+            runCatching { resolver.delete(uri, null, null) }
+            throw error
+        }
         values.clear()
         values.put(MediaStore.Video.Media.IS_PENDING, 0)
         resolver.update(uri, values, null, null)
@@ -450,17 +482,19 @@ private fun publish(context: Context, file: File): Uri? = runCatching {
     } else {
         val dest = File(legacyDir(Environment.DIRECTORY_MOVIES), file.name)
         file.inputStream().use { input -> dest.outputStream().use { out -> input.copyTo(out, 1 shl 16) } }
-        val uri = indexLegacy(context, dest, "video/mp4", MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+        val uri = indexLegacy(context, dest, "video/mp4", MediaStore.Video.Media.EXTERNAL_CONTENT_URI) ?: android.net.Uri.fromFile(dest)
         file.delete()
         uri
     }
 }.getOrNull()
 
 private fun share(context: Context, uri: Uri) {
-    val send = Intent(Intent.ACTION_SEND).apply {
-        type = context.contentResolver.getType(uri) ?: "video/mp4"
-        putExtra(Intent.EXTRA_STREAM, uri)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    runCatching {
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = context.contentResolver.getType(uri) ?: "video/mp4"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(send, null))
     }
-    context.startActivity(Intent.createChooser(send, null))
 }

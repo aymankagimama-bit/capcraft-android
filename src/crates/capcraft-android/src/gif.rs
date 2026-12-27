@@ -37,9 +37,15 @@ pub(crate) fn gif_size(width: u32, height: u32, short_side: u32) -> (u32, u32) {
     (size(width), size(height))
 }
 
-/// The delay after each picture, in the hundredths of a second GIF counts in.
-pub(crate) fn gif_delay(fps: u32) -> u16 {
-    (100.0 / f64::from(fps.clamp(1, 50))).round() as u16
+/// The delay after picture `index`, in the hundredths of a second GIF counts in.
+/// A single rounded delay drifts: 15 pictures a second came out as 7 hundredths
+/// each, 14.3 a second, so a GIF ran 5% fast and its sound-less length no longer
+/// matched the timeline. Each delay here is the gap between two rounded times, so
+/// they add up to the real duration.
+pub(crate) fn gif_delay(fps: u32, index: i64) -> u16 {
+    let fps = f64::from(fps.clamp(1, 50));
+    let at = |n: i64| (n as f64 * 100.0 / fps).round() as i64;
+    (at(index + 1) - at(index)).clamp(1, i64::from(u16::MAX)) as u16
 }
 
 /// Draws the open project into a GIF at `settings` on a thread of its own,
@@ -67,17 +73,21 @@ pub fn start_gif_export(
         .name("capcraft-gif".to_owned())
         .spawn(move || {
             let cancel = job.cancel_handle();
-            let result = write(
-                &session,
-                &settings,
-                width,
-                height,
-                view.duration_us,
-                &|fraction| {
-                    listener.on_progress(fraction);
-                    !cancel.load(Ordering::Relaxed)
-                },
-            );
+            // a panic must not leave the screen waiting for a GIF that will never finish
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write(
+                    &session,
+                    &settings,
+                    width,
+                    height,
+                    view.duration_us,
+                    &|fraction| {
+                        listener.on_progress(fraction);
+                        !cancel.load(Ordering::Relaxed)
+                    },
+                )
+            }))
+            .unwrap_or_else(|_| Err("the export stopped unexpectedly".to_owned()));
             match result {
                 Ok(()) => listener.on_done(settings.output.clone()),
                 Err(message) => {
@@ -111,7 +121,6 @@ pub(crate) fn write(
     encoder
         .set_repeat(gif::Repeat::Infinite)
         .map_err(|error| error.to_string())?;
-    let delay = gif_delay(fps);
     for index in 0..frames {
         let at = (index as f64 * 1e6 / f64::from(fps)).round() as i64;
         let mut picture = session
@@ -128,7 +137,7 @@ pub(crate) fn write(
         // speed 10: NeuQuant's own balance of time and colour
         let mut frame =
             gif::Frame::from_rgba_speed(width as u16, height as u16, &mut picture.rgba, 10);
-        frame.delay = delay;
+        frame.delay = gif_delay(fps, index);
         encoder
             .write_frame(&frame)
             .map_err(|error| error.to_string())?;
@@ -151,8 +160,17 @@ mod tests {
 
     #[test]
     fn delays_are_in_hundredths() {
-        assert_eq!(gif_delay(10), 10);
-        assert_eq!(gif_delay(15), 7);
-        assert_eq!(gif_delay(0), 100);
+        assert_eq!(gif_delay(10, 0), 10);
+        assert_eq!(gif_delay(0, 0), 100);
+        assert_eq!(gif_delay(50, 3), 2);
+    }
+
+    /// Whatever the rate, the delays of a second's pictures add up to a second.
+    #[test]
+    fn delays_add_up_to_the_real_time() {
+        for fps in [1, 7, 10, 12, 15, 24, 25, 30, 50] {
+            let total: i64 = (0..i64::from(fps)).map(|i| i64::from(gif_delay(fps, i))).sum();
+            assert_eq!(total, 100, "{fps} pictures a second");
+        }
     }
 }

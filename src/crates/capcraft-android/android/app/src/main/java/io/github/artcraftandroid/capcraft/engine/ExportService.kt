@@ -28,7 +28,20 @@ class ExportService : Service() {
         } else {
             startForeground(ID, notification)
         }
+        synchronized(Companion) {
+            starting = false
+            // the export ended before this got to the foreground: stop only now
+            if (endedEarly) {
+                endedEarly = false
+                stopSelf()
+            }
+        }
         return START_NOT_STICKY
+    }
+
+    /** Android 15+ limits how long a dataSync service may run; not stopping here crashes the app. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf()
     }
 
     companion object {
@@ -38,6 +51,9 @@ class ExportService : Service() {
 
         /** The last share shown, so the notification is redrawn every few percent rather than every frame. */
         @Volatile private var shown = -1
+
+        private var starting = false
+        private var endedEarly = false
 
         private fun channel(context: Context) {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -66,7 +82,12 @@ class ExportService : Service() {
         /** Starts keeping the app alive for an export. */
         fun start(context: Context) {
             shown = -1
-            runCatching { ContextCompat.startForegroundService(context, Intent(context, ExportService::class.java)) }
+            synchronized(this) {
+                starting = true
+                endedEarly = false
+                runCatching { ContextCompat.startForegroundService(context, Intent(context, ExportService::class.java)) }
+                    .onFailure { starting = false }
+            }
         }
 
         /** Shows how far the export has got, every few percent. */
@@ -79,7 +100,11 @@ class ExportService : Service() {
 
         /** Stops keeping the app alive; with [message], leaves a notification saying how it ended. */
         fun finish(context: Context, message: String?) {
-            runCatching { context.stopService(Intent(context, ExportService::class.java)) }
+            // stopping a foreground service before it has called startForeground crashes the app
+            synchronized(this) {
+                if (starting) endedEarly = true
+                else runCatching { context.stopService(Intent(context, ExportService::class.java)) }
+            }
             if (message == null) return
             runCatching {
                 channel(context)

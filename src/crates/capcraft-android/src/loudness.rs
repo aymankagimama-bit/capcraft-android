@@ -29,7 +29,8 @@ pub(crate) fn level(samples: &[f32], rate: u32) -> Option<f64> {
     let block = (rate as usize * 2 / 5).max(1);
     let powers: Vec<f64> = samples
         .chunks(block)
-        .filter(|chunk| chunk.len() * 2 >= block)
+        // a short clip is one short block: still measured, not called silent
+        .filter(|chunk| chunk.len() * 2 >= block || samples.len() < block)
         .map(|chunk| {
             chunk
                 .iter()

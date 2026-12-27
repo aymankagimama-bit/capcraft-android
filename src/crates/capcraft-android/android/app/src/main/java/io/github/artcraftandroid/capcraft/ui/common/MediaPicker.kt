@@ -674,7 +674,8 @@ private fun decodeSampled(context: Context, uri: Uri, width: Int, height: Int): 
     resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
     var sample = 1
-    while (bounds.outWidth / (sample * 2) >= width || bounds.outHeight / (sample * 2) >= height) sample *= 2
+    // both sides must still cover the target after halving (it was "either", so a wide or tall picture came out blurry)
+    while (bounds.outWidth / (sample * 2) >= width && bounds.outHeight / (sample * 2) >= height) sample *= 2
     val options = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
     resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, options) }
 }.getOrNull()

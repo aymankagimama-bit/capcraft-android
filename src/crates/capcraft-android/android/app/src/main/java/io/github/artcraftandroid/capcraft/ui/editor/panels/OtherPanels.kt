@@ -346,7 +346,7 @@ fun AnimationChoices(vm: EditorViewModel, clipId: String, fixedTab: Int? = null,
             // first on the chain, before the title's glow, shadow and curve
             val next = JSONArray()
             if (words != null) {
-                val params = JSONObject().put("span", inAnim!!.seconds.toDouble()).put("karaoke", if (words == "Karaoke") 1 else 0)
+                val params = JSONObject().put("span", (inAnim!!.seconds * minOf(1f, maxSeconds / (inAnim!!.seconds + (outAnim?.seconds ?: 0f)).coerceAtLeast(0.01f))).toDouble()).put("karaoke", if (words == "Karaoke") 1 else 0)
                 next.put(JSONObject().put("id", WORDS).put("params", params))
             }
             for (i in 0 until chain.length()) chain.getJSONObject(i).let { if (it.optString("id") != WORDS) next.put(it) }
@@ -692,12 +692,18 @@ fun VoiceoverPanel(vm: EditorViewModel) {
         val r = recorder ?: return
         recorder = null
         vm.recording = false
-        runCatching { r.stop() }
+        // stop() throws when nothing was captured (tapped off at once): that file is unusable
+        val captured = runCatching { r.stop() }.isSuccess
         r.release()
         vm.stop()
         vm.setMuted(false)
         val made = file ?: return
         file = null
+        if (!captured) {
+            made.delete()
+            vm.message = "The recording was too short."
+            return
+        }
         val chain = JSONArray()
         if (enhance) chain.put(JSONObject().put("id", "concat.enhance-voice").put("params", JSONObject()))
         voice?.let { chain.put(JSONObject().put("id", it.id).put("params", JSONObject())) }
@@ -724,7 +730,18 @@ fun VoiceoverPanel(vm: EditorViewModel) {
         vm.start()
     }
 
-    DisposableEffect(Unit) { onDispose { stop() } }
+    // leaving the app ends the take, so the microphone does not stay open in the background
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycle) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) stop()
+        }
+        lifecycle.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.lifecycle.removeObserver(observer)
+            stop()
+        }
+    }
 
     PanelFrame("Record", vm, height = if (choosingVoice) 270.dp else 220.dp, titleOnTop = true) {
         if (choosingVoice) {

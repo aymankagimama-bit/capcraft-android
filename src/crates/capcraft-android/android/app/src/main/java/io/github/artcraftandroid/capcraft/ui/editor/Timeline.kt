@@ -553,6 +553,7 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
             // Read in the draw scope, not during composition: a thumbnail arriving invalidates
             // this canvas's drawing only, instead of recomposing the whole timeline.
             @Suppress("UNUSED_EXPRESSION") Thumbs.version.intValue
+            Thumbs.beginDraw()
             val pxPerUs = Track.DP_PER_SECOND * dp * zoom / 1_000_000f
             val layout = Layout(size.width, size.height, dp, vm.playhead, pxPerUs, vScroll.coerceAtMost(Float.MAX_VALUE), rows, openKinds(vm))
             drawRect(Palette.Timeline)
@@ -573,9 +574,12 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
                         drawRect(Palette.HintRow, Offset(layout.x(0), top), Size(size.width - layout.x(0), layout.rowHeight(index)))
                     }
                 }
+                val picked = vm.selected
                 rows.forEachIndexed { index, row ->
-                    // the selected clip last, so its handles lie over its neighbours
-                    row.clips.sortedBy { it.id == vm.selected }.forEach { clip ->
+                    // the selected clip last, so its handles lie over its neighbours; a row with none selected is
+                    // drawn as it is, not sorted into a new list on every frame of playback
+                    val ordered = if (picked != null && row.clips.any { it.id == picked }) row.clips.sortedBy { it.id == picked } else row.clips
+                    ordered.forEach { clip ->
                         var r = layout.clipRect(index, clip)
                         val t = trim
                         if (t != null && t.first == clip.id) {
@@ -1071,42 +1075,68 @@ private fun DrawScope.drawFrames(clip: ClipView, r: Rect, layout: Layout) {
     if (r.width <= 0f) return
     if (clip.kind == "image") {
         val pic = Thumbs.still(clip.path, 0, (tile * 1.2f).roundToInt()) ?: return
-        var x = r.left
-        while (x < r.right) {
-            if (x + tile > 0 && x < layout.width) drawCropped(pic, Rect(x, r.top, x + tile, r.bottom))
+        var x = r.left + ((-r.left) / tile).toInt().coerceAtLeast(0) * tile
+        while (x < r.right && x < layout.width) {
+            if (x + tile > 0) drawCropped(pic, Rect(x, r.top, x + tile, r.bottom))
             x += tile
         }
         return
     }
     val needed = ceil(r.width / tile).toInt().coerceAtLeast(1)
-    // A strip is decoded in the background at one of these steps. Capping at 32 keeps a long clip
-    // from asking for sixty full decodes just to draw a row that is only a few tiles wide; the
-    // step repeats the frames it has where the clip is longer than the strip.
-    val count = when {
-        needed <= 4 -> needed
-        needed <= 8 -> 8
-        needed <= 16 -> 16
-        else -> 32
+    // only the tiles on screen: a long clip has thousands
+    val first = ((-r.left) / tile).toInt().coerceAtLeast(0)
+    val last = min(needed - 1, ((layout.width - r.left) / tile).toInt())
+    if (first > last) return
+    val sourcePerTile = (tile / layout.pxPerUs * clip.speed).toDouble().coerceAtLeast(1.0)
+    var step = MIN_STEP_US
+    while (step * 2 <= sourcePerTile) step *= 2
+    val height = (tile * 0.8f).roundToInt().coerceAtLeast(16)
+    // one still of the clip's start stands in until a block arrives, so the row is never black
+    val poster = Thumbs.still(clip.path, clip.sourceStartUs / POSTER_US * POSTER_US, height)
+    clipRect(r.left, r.top, r.right, r.bottom) {
+        for (i in first..last) {
+            val x = r.left + i * tile
+            val at = clip.sourceStartUs + ((i + 0.5) * sourcePerTile).toLong()
+            val index = at / step
+            var strip = Thumbs.tiles(clip.path, step, index / Thumbs.TILES, height)
+            var frame = blockFrame(at, step, clip.mediaDurationUs)
+            if (strip == null) {
+                // another zoom level's picture of the same instant, if one is cached
+                for (other in longArrayOf(step * 2, step / 2, step * 4, step / 4, step * 8)) {
+                    if (other < MIN_STEP_US) continue
+                    val n = at / other
+                    strip = Thumbs.cachedTiles(clip.path, other, n / Thumbs.TILES, height) ?: continue
+                    frame = blockFrame(at, other, clip.mediaDurationUs)
+                    break
+                }
+            }
+            val found = strip
+            if (found == null) {
+                if (poster != null) drawCropped(poster, Rect(x, r.top, x + tile, r.bottom))
+                continue
+            }
+            val frameW = found.width / Thumbs.TILES
+            val srcW = min(frameW, found.height).coerceAtLeast(1)
+            drawImage(
+                found.asImageBitmap(),
+                srcOffset = IntOffset(frame * frameW + (frameW - srcW) / 2, 0),
+                srcSize = IntSize(srcW, found.height),
+                dstOffset = IntOffset(x.roundToInt(), r.top.roundToInt()),
+                dstSize = IntSize(tile.roundToInt() + 1, r.height.roundToInt()),
+            )
+        }
     }
-    val from = clip.sourceStartUs
-    val to = clip.sourceStartUs + (clip.durationUs * clip.speed).toLong()
-    val strip = Thumbs.strip(clip.id, clip.path, from, to, count, (tile * 0.8f).roundToInt().coerceAtLeast(16)) ?: return
-    val frameW = strip.width.toFloat() / count
-    val img = strip.asImageBitmap()
-    for (i in 0 until needed) {
-        val x = r.left + i * tile
-        if (x + tile < 0 || x > layout.width) continue
-        val src = min(count - 1, (i.toLong() * count / needed).toInt())
-        val srcW = min(frameW, strip.height.toFloat())
-        val srcX = src * frameW + (frameW - srcW) / 2
-        drawImage(
-            img,
-            srcOffset = IntOffset(srcX.roundToInt(), 0),
-            srcSize = IntSize(srcW.roundToInt().coerceAtLeast(1), strip.height),
-            dstOffset = IntOffset(x.roundToInt(), r.top.roundToInt()),
-            dstSize = IntSize(tile.roundToInt(), r.height.roundToInt()),
-        )
-    }
+}
+
+private const val MIN_STEP_US = 500_000L
+private const val POSTER_US = 10_000_000L
+
+/** Which frame of a block shows source time [at]: the file's last block is shorter than the rest. */
+private fun blockFrame(at: Long, step: Long, mediaUs: Long): Int {
+    val full = step * Thumbs.TILES
+    val from = at / full * full
+    val span = if (mediaUs > from) min(full, mediaUs - from) else full
+    return ((at - from) * Thumbs.TILES / span).toInt().coerceIn(0, Thumbs.TILES - 1)
 }
 
 private fun DrawScope.drawWave(vm: EditorViewModel, clip: ClipView, r: Rect, layout: Layout) {

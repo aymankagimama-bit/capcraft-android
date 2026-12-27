@@ -83,13 +83,19 @@ pub fn start_export(
         .spawn(move || {
             let cancel = job.cancel_handle();
             let mut last = -1.0f32;
-            let result = concat_host::export::run(&request, &cancel, |progress: Progress| {
-                let fraction = fraction_of(progress);
-                if fraction - last >= 0.005 || fraction >= 1.0 {
-                    last = fraction;
-                    listener.on_progress(fraction);
-                }
-            });
+            // A panic in the encoder or a decoder would end this thread without a word: the
+            // listener never heard, and the export screen sat at its last percent for good.
+            // Caught, it is reported as a failure like any other.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                concat_host::export::run(&request, &cancel, |progress: Progress| {
+                    let fraction = fraction_of(progress);
+                    if fraction - last >= 0.005 || fraction >= 1.0 {
+                        last = fraction;
+                        listener.on_progress(fraction);
+                    }
+                })
+            }))
+            .unwrap_or_else(|_| Err("the export stopped unexpectedly".to_owned()));
             match result {
                 Ok(path) => listener.on_done(path),
                 Err(message) => listener.on_failed(message, job.cancelled()),

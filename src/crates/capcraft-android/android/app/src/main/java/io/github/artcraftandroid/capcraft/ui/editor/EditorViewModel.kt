@@ -107,6 +107,17 @@ sealed interface Panel {
 /** Where the timeline keeps beat marks, by media id. */
 private const val BEATS = "capcraftBeats"
 
+/**
+ * Slider drags that change one plain number on a clip and nothing else on the timeline: their sliders
+ * keep the value they show themselves, and nothing reads the clip back mid-drag. Each step of these
+ * goes to the engine without a new timeline view coming back: building the view costs more the fuller
+ * the timeline is, and handing it to the UI recomposed the timeline, the dock and the panels for every
+ * few pixels of the thumb. The preview is asked for its frame as for a drag on it, and the view is
+ * read once when the finger lifts ([EditorViewModel.endGesture]). Drags that read the clip's chain to
+ * build the next step (effects, text, adjust) or move the clips (speed) are not on this list.
+ */
+private val QUIET_GESTURES = setOf("opacity", "volume", "blend-opacity", "fadein", "fadeout")
+
 /** The app's settings file, and the linkage switch in it. */
 private const val SETTINGS = "capcraft-settings"
 private const val LINKAGE_KEY = "linkage"
@@ -675,7 +686,7 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
             while (true) {
                 val (next, g) = pendingGesture ?: break
                 pendingGesture = null
-                if (g == "preview-transform") {
+                if (g == "preview-transform" || g in QUIET_GESTURES) {
                     withContext(Threads.commands) { runCatching { s.applyQuiet(next.toString(), g) } }
                         .onSuccess {
                             viewStale = true
@@ -738,19 +749,25 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
         }
     }.getOrDefault(emptyMap())
 
-    private var captionsRead: Pair<ULong?, Set<String>> = null to emptySet()
+    private var captionsRevision: ULong? = null
+    private var captionsCache: Set<String> by mutableStateOf(emptySet())
 
     /** The titles that are the timeline's captions, by id: made by Auto captions, Enter captions or a caption file. */
     val captions: Set<String>
         get() {
             val revision = timeline?.revision
-            if (captionsRead.first == revision && revision != null) return captionsRead.second
-            val read = runCatching {
-                val ids = session?.extra("capcraftCaptions")?.takeIf { it.isNotBlank() }?.let { JSONArray(it) } ?: JSONArray()
-                (0 until ids.length()).map { ids.optString(it) }.toSet()
-            }.getOrDefault(emptySet<String>())
-            captionsRead = revision to read
-            return read
+            if (revision != null && revision != captionsRevision) {
+                captionsRevision = revision
+                viewModelScope.launch {
+                    captionsCache = withContext(Threads.commands) {
+                        runCatching {
+                            val ids = session?.extra("capcraftCaptions")?.takeIf { it.isNotBlank() }?.let { JSONArray(it) } ?: JSONArray()
+                            (0 until ids.length()).map { ids.optString(it) }.toSet()
+                        }.getOrDefault(emptySet())
+                    }
+                }
+            }
+            return captionsCache
         }
 
     /** Where [clip]'s beats fall on the timeline, those inside the clip. */
@@ -1072,6 +1089,9 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
         withContext(Threads.commands) { runCatching { session?.save() } }
     }
 
+    /** Set once an empty project has been deleted, so nothing writes it back. */
+    private var discarded = false
+
     /** Saves now and lets the player go; a project left with nothing on it is deleted. */
     suspend fun close() {
         saveJob?.cancel()
@@ -1085,6 +1105,7 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
             runCatching { pause() }
             runCatching { clearPlayback() }
             if (empty) {
+                discarded = true
                 runCatching { io.github.artcraftandroid.capcraft.core.deleteProject(path) }
             } else {
                 runCatching { session?.save() }
@@ -1094,9 +1115,18 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
 
     override fun onCleared() {
         super.onCleared()
-        runCatching { session?.save() }
+        val s = session
+        val keep = !discarded
         runCatching { clearPlayback() }
-        session?.destroy()
+        // Writing the project is disk work and takes the engine's lock: on the main thread it froze the
+        // screen as the editor closed (and could stall it for seconds while an edit was still applying).
+        // It is done on its own thread, and the session is let go only once the write is finished.
+        if (s != null) {
+            Thread {
+                if (keep) runCatching { s.save() }
+                runCatching { s.destroy() }
+            }.apply { name = "capcraft-close"; start() }
+        }
     }
 
     class Factory(private val app: Application, private val path: String) : ViewModelProvider.Factory {
