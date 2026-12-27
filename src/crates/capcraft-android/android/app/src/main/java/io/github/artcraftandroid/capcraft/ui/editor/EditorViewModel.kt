@@ -656,7 +656,7 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
 
     /** A gesture command still waiting to go, with the one already in flight: see [command]. */
     private var gestureJob: Job? = null
-    private var pendingGesture: Pair<JSONObject, String?>? = null
+    private var pendingGesture: Pair<JSONObject, String>? = null
 
     /**
      * Applies one engine command; with [gesture] named, moves under it fold into one undo step.
