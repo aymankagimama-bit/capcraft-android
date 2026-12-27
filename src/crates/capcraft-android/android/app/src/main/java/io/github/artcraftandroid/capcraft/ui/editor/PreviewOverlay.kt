@@ -14,6 +14,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -31,6 +32,7 @@ import io.github.artcraftandroid.capcraft.ui.Palette
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -72,7 +74,6 @@ private fun cornerAt(pts: List<Offset>, p: Offset, reach: Float): Int = pts.inde
 fun PreviewOverlay(vm: EditorViewModel, modifier: Modifier) {
     val session = vm.session
     val revision = vm.timeline?.revision ?: 0L
-    val playhead = vm.playhead
     val playing = vm.playing
     val touchSlop = LocalViewConfiguration.current.touchSlop
     /** A transform being dragged, shown before the engine has it. */
@@ -80,12 +81,23 @@ fun PreviewOverlay(vm: EditorViewModel, modifier: Modifier) {
     /** The frame's middle lines the dragged picture is caught on, shown as guides: up and down, across. */
     var guides by remember { mutableStateOf(false to false) }
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
-    val boxes by produceState(emptyList<ClipBox>(), session, revision, playhead, playing) {
+    // Keyed on playhead too, not just session/revision/playing: a scrub or a drag moves the
+    // playhead many times a second, and asking the engine for the boxes at every one of those
+    // would queue up behind edits on its single command lane the same way the edits themselves
+    // once did. conflate() keeps only the newest playhead once a query is already running, so a
+    // fast move collapses to one query for wherever the finger ends up, not one per tick.
+    val boxes by produceState(emptyList<ClipBox>(), session, revision, playing) {
         if (session == null || playing) {
             value = emptyList()
             return@produceState
         }
-        value = withContext(Threads.commands) { runCatching { session.clipBoxes(playhead) }.getOrDefault(emptyList()) }
+        snapshotFlow { vm.playhead }.conflate().collect { at ->
+            // while the finger scrubs, leave the engine to the picture
+            if (android.os.SystemClock.uptimeMillis() - vm.scrubbedAt < 150) kotlinx.coroutines.delay(120)
+            value = withContext(Threads.commands) { runCatching { session.clipBoxes(at) }.getOrDefault(emptyList()) }
+            // the dragged box is kept until the engine's own arrives, so it does not jump back
+            live = null
+        }
     }
     val selected = vm.selected
     // read inside the gesture, which must not restart when an edit brings new boxes
@@ -163,8 +175,7 @@ fun PreviewOverlay(vm: EditorViewModel, modifier: Modifier) {
                             push(next)
                             change.consume()
                         }
-                        if (turned) vm.endGesture()
-                        live = null
+                        if (turned) vm.endGesture() else live = null
                         return@awaitEachGesture
                     }
                     if (framedBox != null && button >= 0) {
@@ -259,7 +270,7 @@ fun PreviewOverlay(vm: EditorViewModel, modifier: Modifier) {
                         val hit = boxes.firstOrNull { inside(it, down.position, w, h) }
                         if (hit == null) vm.select(null) else if (hit.clipId != vm.selected) vm.select(hit.clipId)
                     }
-                    live = null
+                    if (!moved) live = null
                     guides = false to false
                 }
             },

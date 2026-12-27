@@ -181,7 +181,7 @@ private fun BeatStrip(vm: EditorViewModel, clip: ClipView) {
         val x1 = x0 + clip.durationUs * pxPerUs
         if (x1 > 0f && x0 < size.width) {
             val buckets = ((x1 - x0) / (3.dp.toPx())).toInt().coerceIn(8, 600)
-            val peaks = if (version >= 0) Thumbs.wave(clip.path, vm.path, fromUs, toUs, buckets) else null
+            val peaks = if (version >= 0) Thumbs.wave("beats", clip.path, vm.path, fromUs, toUs, buckets) else null
             val base = top + h - 6.dp.toPx()
             val reach = h - 14.dp.toPx()
             val line = Path()

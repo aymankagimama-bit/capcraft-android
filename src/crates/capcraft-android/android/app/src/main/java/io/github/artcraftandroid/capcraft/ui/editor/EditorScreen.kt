@@ -344,9 +344,16 @@ private class FrameBuffers {
     }
 }
 
+/** [width] by [height] made no more than [short] on its short side, both even. */
+private fun capped(width: Int, height: Int, short: Int): Pair<UInt, UInt> {
+    val k = min(1f, short.toFloat() / min(width, height).coerceAtLeast(1))
+    fun even(v: Int) = ((v * k).roundToInt() / 2 * 2).coerceAtLeast(2).toUInt()
+    return even(width) to even(height)
+}
+
 @Composable
 private fun rememberFrames(vm: EditorViewModel, width: Int, height: Int): ImageBitmap? {
-    var image by remember { mutableStateOf<ImageBitmap?>(null) }
+    var image by remember { mutableStateOf<ImageBitmap?>(vm.lastFrame?.asImageBitmap()) }
     val buffers = remember { FrameBuffers() }
     val meter = remember { ScrubMeter() }
     val session = vm.session
@@ -363,13 +370,11 @@ private fun rememberFrames(vm: EditorViewModel, width: Int, height: Int): ImageB
             val den = (vm.timeline?.fpsDen ?: 1L).coerceAtLeast(1L)
             fun frameAt(us: Long) = us * num / (den * 1_000_000L)
             fun timeOf(frame: Long) = (4 * frame + 1) * den * 1_000_000L / (4 * num)
-            suspend fun make(frame: Long): Bitmap? {
-                val pic = withContext(Threads.preview) {
-                    runCatching { s.frame(timeOf(frame), width.toUInt(), height.toUInt(), Motion.PLAYING) }.getOrNull()
-                } ?: return null
-                val b = pic.intoBitmap(buffers.take()) ?: return null
-                buffers.put(b)
-                return b
+            val (w, h) = capped(width, height, 720)
+            suspend fun make(frame: Long): Bitmap? = withContext(Threads.preview) {
+                runCatching {
+                    s.frame(timeOf(frame), w, h, Motion.PLAYING).intoBitmap(buffers.take())?.also(buffers::put)
+                }.onFailure { android.util.Log.w("CapCraft", "frame failed", it) }.getOrNull()
             }
             var shown = -1L
             var ready: Bitmap? = null
@@ -386,7 +391,7 @@ private fun rememberFrames(vm: EditorViewModel, width: Int, height: Int): ImageB
                     val frame = frameAt(vm.playhead)
                     if (frame == shown) continue
                     if (shown >= 0 && frame > shown + 1) skipped += frame - shown - 1
-                    val b = (if (frame == readyFrame) ready else null) ?: make(frame) ?: break
+                    val b = (if (frame == readyFrame) ready else null) ?: make(frame) ?: continue
                     image = b.asImageBitmap()
                     shown = frame
                     frames++
@@ -398,25 +403,33 @@ private fun rememberFrames(vm: EditorViewModel, width: Int, height: Int): ImageB
                         since = now
                     }
                     readyFrame = frame + 1
-                    ready = make(readyFrame) ?: break
+                    ready = make(readyFrame)
                 }
             }
         } else {
             suspend fun show(at: Long, motion: Motion) {
                 val started = System.nanoTime()
-                val pic = withContext(Threads.preview) {
-                    runCatching { s.frame(at, width.toUInt(), height.toUInt(), motion) }.getOrNull()
-                } ?: return
+                // under a finger, 540 on the short side; at rest, full size
+                val (w, h) = if (motion == Motion.SCRUBBING) capped(width, height, 540) else capped(width, height, 1080)
+                suspend fun draw(): Bitmap? = withContext(Threads.preview) {
+                    runCatching { s.frame(at, w, h, motion).intoBitmap(buffers.take())?.also(buffers::put) }
+                        .onFailure { android.util.Log.w("CapCraft", "frame failed", it) }.getOrNull()
+                }
+                var b = draw()
+                if (b == null && motion == Motion.STILL) {
+                    // one more try, so a single failure does not leave the monitor black
+                    delay(120)
+                    b = draw()
+                }
+                if (b == null) return
                 if (motion == Motion.SCRUBBING) meter.add(started)
-                val b = pic.intoBitmap(buffers.take()) ?: return
-                buffers.put(b)
                 vm.lastFrame = b
                 image = b.asImageBitmap()
             }
             var rest: Job? = null
             // Every frame made is shown, and the next is made for wherever the playhead is by then:
             // a drag moves it faster than frames are made, and waiting for it to hold still showed few
-            snapshotFlow { vm.playhead to vm.timeline?.revision }.conflate().collect { (playhead, _) ->
+            snapshotFlow { Triple(vm.playhead, vm.timeline?.revision, vm.frameTick) }.conflate().collect { (playhead) ->
                 rest?.cancel()
                 // the last frame, not the black just past it, at the very end
                 val end = vm.timeline?.durationUs ?: 0L
@@ -466,8 +479,12 @@ private fun PlayBar(vm: EditorViewModel) {
                 }
             }
             if (sel != null && sel.kind != "layer") {
-                val onKey = sel.keysUs.any { kotlin.math.abs(sel.startUs + it - vm.playhead) <= 34_000 }
-                val inside = vm.playhead >= sel.startUs && vm.playhead <= sel.startUs + sel.durationUs
+                val onKey = androidx.compose.runtime.remember(sel) {
+                    androidx.compose.runtime.derivedStateOf { sel.keysUs.any { kotlin.math.abs(sel.startUs + it - vm.playhead) <= 34_000 } }
+                }.value
+                val inside = androidx.compose.runtime.remember(sel) {
+                    androidx.compose.runtime.derivedStateOf { vm.playhead >= sel.startUs && vm.playhead <= sel.startUs + sel.durationUs }
+                }.value
                 Box(
                     Modifier.size(36.dp).clickable(enabled = inside) { vm.stop(); vm.edit { toggleKeyframe(sel.id, vm.playhead) } },
                     contentAlignment = Alignment.Center,

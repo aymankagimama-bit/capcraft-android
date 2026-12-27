@@ -1090,7 +1090,7 @@ private fun DrawScope.drawFrames(clip: ClipView, r: Rect, layout: Layout) {
     }
     val from = clip.sourceStartUs
     val to = clip.sourceStartUs + (clip.durationUs * clip.speed).toLong()
-    val strip = Thumbs.strip(clip.path, from, to, count, (tile * 0.8f).roundToInt().coerceAtLeast(16)) ?: return
+    val strip = Thumbs.strip(clip.id, clip.path, from, to, count, (tile * 0.8f).roundToInt().coerceAtLeast(16)) ?: return
     val frameW = strip.width.toFloat() / count
     val img = strip.asImageBitmap()
     for (i in 0 until needed) {
@@ -1116,7 +1116,7 @@ private fun DrawScope.drawWave(vm: EditorViewModel, clip: ClipView, r: Rect, lay
     val quant = 1 shl (32 - Integer.numberOfLeadingZeros(buckets - 1)).coerceIn(3, 11)
     val from = clip.sourceStartUs
     val to = clip.sourceStartUs + (clip.durationUs * clip.speed).toLong()
-    val wave = Thumbs.wave(clip.path, vm.path, from, to, quant) ?: return
+    val wave = Thumbs.wave(clip.id, clip.path, vm.path, from, to, quant) ?: return
     val w = r.width / wave.size
     val mid = r.top + r.height / 2
     for (i in wave.indices) {

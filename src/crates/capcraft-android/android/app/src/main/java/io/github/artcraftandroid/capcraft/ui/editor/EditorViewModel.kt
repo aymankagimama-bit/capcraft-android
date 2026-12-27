@@ -169,6 +169,10 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
     @Volatile var lastFrame: android.graphics.Bitmap? = null
 
     private var saveJob: Job? = null
+    /** Counts preview-drag steps: each asks for a new frame while [timeline] waits for the drag to end. */
+    var frameTick by mutableStateOf(0)
+        private set
+    private var viewStale = false
     private var seekJob: Job? = null
     private var startJob: Job? = null
     private var playRequest = 0
@@ -639,15 +643,70 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
     /** A GIF's pictures per second. */
     var gifFps by mutableStateOf(10)
 
-    /** Applies one engine command; with [gesture] named, moves under it fold into one undo step. */
+    /** A gesture command still waiting to go, with the one already in flight: see [command]. */
+    private var gestureJob: Job? = null
+    private var pendingGesture: Pair<JSONObject, String?>? = null
+
+    /**
+     * Applies one engine command; with [gesture] named, moves under it fold into one undo step.
+     *
+     * A dragged slider, or the preview's own drag, calls this on every tiny move - every few
+     * milliseconds, often faster than the engine can apply one and hand back a fresh view, and
+     * slower still once the timeline carries a few overlays. Launching a fresh edit for every one
+     * of those moves queued them up behind each other on the engine's single command lane, the
+     * same trap [scrub] was written to avoid for the playhead; worse, the engine's [apply] and the
+     * preview's `frame` share one lock, so a long queue of pending edits also stalled the preview
+     * itself until it drained - the black screen a busy drag could show. With [gesture] named, at
+     * most one command is in flight and one more waiting: a newer move just replaces the one still
+     * waiting, so a burst collapses to whatever the engine can keep up with, and the latest value
+     * always wins. Without [gesture] (a one-off edit, not a drag) this still applies right away.
+     */
     fun command(json: JSONObject, gesture: String? = null) {
-        edit { apply(json.toString(), gesture) }
+        if (gesture == null) {
+            edit { apply(json.toString(), gesture) }
+            return
+        }
+        pendingGesture = json to gesture
+        // a drag under way: the monitor draws the light copy until it rests
+        scrubbedAt = android.os.SystemClock.uptimeMillis()
+        if (gestureJob?.isActive == true) return
+        val s = session ?: return
+        gestureJob = viewModelScope.launch {
+            while (true) {
+                val (next, g) = pendingGesture ?: break
+                pendingGesture = null
+                if (g == "preview-transform") {
+                    withContext(Threads.commands) { runCatching { s.applyQuiet(next.toString(), g) } }
+                        .onSuccess {
+                            viewStale = true
+                            scrubbedAt = android.os.SystemClock.uptimeMillis()
+                            frameTick++
+                            scheduleSave()
+                        }.onFailure { fail(it) }
+                    continue
+                }
+                val result = withContext(Threads.commands) { runCatching { s.apply(next.toString(), g) } }
+                result.onSuccess { v ->
+                    scrubbedAt = android.os.SystemClock.uptimeMillis()
+                    timeline = v
+                    if (selected != null && clip(selected!!) == null) selected = null
+                    scheduleSave()
+                }.onFailure { fail(it) }
+            }
+        }
     }
 
-    /** Ends a slider drag: the next move is a new undo step. */
+    /** Ends a slider drag: the next move is a new undo step. Waits for any gesture command still in flight or waiting, so the last move of the drag is never left out of its undo step or applied after the boundary. */
     fun endGesture() {
         val s = session ?: return
-        viewModelScope.launch(Threads.commands) { runCatching { s.endGesture() } }
+        viewModelScope.launch {
+            gestureJob?.join()
+            withContext(Threads.commands) { runCatching { s.endGesture() } }
+            if (viewStale) {
+                viewStale = false
+                withContext(Threads.commands) { runCatching { s.view() } }.onSuccess { timeline = it }.onFailure { fail(it) }
+            }
+        }
     }
 
     /** Changes clip properties: [patch] holds the engine's field names (volume, opacity, flipH...). */
@@ -655,22 +714,29 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
         command(JSONObject().put("op", "updateClip").put("clipId", clipId).put("patch", patch), gesture)
     }
 
-    private var beatsRead: Pair<ULong?, Map<String, List<Double>>> = null to emptyMap()
+    private var beatsRevision: ULong? = null
+    private var beatsCache: Map<String, List<Double>> by mutableStateOf(emptyMap())
 
-    /** Beat marks by media id, as times in the file in seconds; kept on the timeline, so undo covers them. */
+    /**
+     * Beat marks by media id, as times in the file in seconds; kept on the timeline, so undo covers them.
+     * Read off the main thread: the timeline asks while drawing, and the engine's lock may be held by an edit.
+     */
     val beats: Map<String, List<Double>>
         get() {
             val revision = timeline?.revision
-            if (beatsRead.first == revision && revision != null) return beatsRead.second
-            val read = runCatching {
-                val json = session?.extra(BEATS)?.takeIf { it.isNotBlank() }?.let(::JSONObject) ?: JSONObject()
-                json.keys().asSequence().associateWith { id ->
-                    json.optJSONArray(id)?.let { a -> (0 until a.length()).map { a.optDouble(it) } }.orEmpty()
-                }
-            }.getOrDefault(emptyMap())
-            beatsRead = revision to read
-            return read
+            if (revision != null && revision != beatsRevision) {
+                beatsRevision = revision
+                viewModelScope.launch { beatsCache = withContext(Threads.commands) { readBeats() } }
+            }
+            return beatsCache
         }
+
+    private fun readBeats(): Map<String, List<Double>> = runCatching {
+        val json = session?.extra(BEATS)?.takeIf { it.isNotBlank() }?.let(::JSONObject) ?: JSONObject()
+        json.keys().asSequence().associateWith { id ->
+            json.optJSONArray(id)?.let { a -> (0 until a.length()).map { a.optDouble(it) } }.orEmpty()
+        }
+    }.getOrDefault(emptyMap())
 
     private var captionsRead: Pair<ULong?, Set<String>> = null to emptySet()
 
@@ -701,7 +767,7 @@ class EditorViewModel(app: Application, val path: String) : AndroidViewModel(app
     /** Sets the beats of the file behind a clip (null or empty takes them off), as one undo step. */
     fun setBeats(mediaId: String, marks: List<Double>?) {
         val all = JSONObject()
-        beats.forEach { (id, list) -> if (id != mediaId) all.put(id, org.json.JSONArray(list)) }
+        readBeats().forEach { (id, list) -> if (id != mediaId) all.put(id, org.json.JSONArray(list)) }
         if (!marks.isNullOrEmpty()) all.put(mediaId, org.json.JSONArray(marks.sorted()))
         command(JSONObject().put("op", "setTimelineExtra").put("key", BEATS).put("value", if (all.length() == 0) JSONObject.NULL else all))
     }

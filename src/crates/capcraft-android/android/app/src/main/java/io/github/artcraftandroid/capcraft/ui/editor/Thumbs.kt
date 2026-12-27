@@ -132,21 +132,22 @@ object Thumbs {
     }
 
     /** A strip of [count] frames of [path] between two source times, [height] pixels tall. */
-    fun strip(path: String, fromUs: Long, toUs: Long, count: Int, height: Int): Bitmap? {
+    fun strip(owner: String, path: String, fromUs: Long, toUs: Long, count: Int, height: Int): Bitmap? {
         val key = "s|$path|$fromUs|$toUs|$count|$height"
         strips.get(key)?.let { return it }
         if (isBlocked(key)) return null
-        val previous = latestStrip.put(path, key)
+        val slot = "$owner|$path"
+        val previous = latestStrip.put(slot, key)
         if (previous != null && previous != key) cancel(previous)
         start(
             key,
-            wanted = { latestStrip[path] == key },
+            wanted = { latestStrip[slot] == key },
             work = {
-                if (kotlin.coroutines.coroutineContext[Job]?.isActive != true || latestStrip[path] != key) return@start null
+                if (kotlin.coroutines.coroutineContext[Job]?.isActive != true || latestStrip[slot] != key) return@start null
                 filmstrip(path, fromUs, toUs, count.toUInt(), height.toUInt()).toBitmap()
             },
             store = { bitmap ->
-                if (latestStrip[path] == key) {
+                if (latestStrip[slot] == key) {
                     strips.put(key, bitmap)
                     publish()
                 }
@@ -175,21 +176,22 @@ object Thumbs {
     }
 
     /** [buckets] peaks of [path] between two source times, 0..1. */
-    fun wave(path: String, project: String, fromUs: Long, toUs: Long, buckets: Int): FloatArray? {
+    fun wave(owner: String, path: String, project: String, fromUs: Long, toUs: Long, buckets: Int): FloatArray? {
         val key = "w|$path|$project|$fromUs|$toUs|$buckets"
         waves.get(key)?.let { return it }
         if (isBlocked(key)) return null
-        val previous = latestWave.put(path, key)
+        val slot = "$owner|$path"
+        val previous = latestWave.put(slot, key)
         if (previous != null && previous != key) cancel(previous)
         start(
             key,
-            wanted = { latestWave[path] == key },
+            wanted = { latestWave[slot] == key },
             work = {
-                if (kotlin.coroutines.coroutineContext[Job]?.isActive != true || latestWave[path] != key) return@start null
+                if (kotlin.coroutines.coroutineContext[Job]?.isActive != true || latestWave[slot] != key) return@start null
                 waveform(path, project, fromUs, toUs, buckets.toUInt()).toFloatArray()
             },
             store = { peaks ->
-                if (latestWave[path] == key) {
+                if (latestWave[slot] == key) {
                     waves.put(key, peaks)
                     publish()
                 }

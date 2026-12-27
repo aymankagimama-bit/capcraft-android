@@ -206,6 +206,8 @@ pub(crate) struct State {
     pub(crate) session: Session,
     revision: u64,
     /// The flattened clip list for the monitor, kept per revision and size.
+    /// A drag is under way: titles are painted in memory, not as PNG files.
+    live: bool,
     flat: Option<(u64, u32, u32, Arc<Vec<ExportClip>>)>,
     /// What each undo step is called, for the notice an undo shows.
     names: crate::history::Names,
@@ -253,6 +255,7 @@ impl MobileSession {
             .is_none()
             .then(|| format!("capcraft-pack-{}", OWN.fetch_add(1, Ordering::Relaxed)));
         let name = gesture.or(own.as_deref());
+        state.live = gesture.is_some();
         // what follows the main clips, as it stood: carried along after the edit
         let tied = crate::linkage::before(state.session.project().active());
         let result = state.session.apply_within(name, command);
@@ -536,6 +539,7 @@ impl MobileSession {
         let mut state = State {
             session,
             revision: 1,
+            live: false,
             flat: None,
             names,
             scrubbed: std::collections::HashSet::new(),
@@ -573,6 +577,18 @@ impl MobileSession {
         Ok(Self::changed(&mut state, created))
     }
 
+    /// [`MobileSession::apply`] for a drag on the preview: no view is built or
+    /// sent back, so a step costs the same however full the timeline is. The
+    /// caller reads [`MobileSession::view`] once the drag ends.
+    pub fn apply_quiet(&self, command: String, gesture: String) -> Result<(), MobileError> {
+        let command = parse(&command)?;
+        let mut state = self.lock();
+        Self::apply_all(&mut state, vec![command], Some(gesture.as_str()))?;
+        state.revision += 1;
+        crate::playback::sync(&state.session);
+        Ok(())
+    }
+
     /// Applies several engine commands (a JSON array) as one undo step.
     pub fn apply_batch(&self, commands: String) -> Result<TimelineView, MobileError> {
         let commands: Vec<Command> = serde_json::from_str(&commands)
@@ -582,7 +598,13 @@ impl MobileSession {
 
     /// Ends the gesture in progress.
     pub fn end_gesture(&self) {
-        self.lock().session.end_gesture();
+        let mut state = self.lock();
+        state.session.end_gesture();
+        if state.live {
+            state.live = false;
+            // the next frame reads the titles as files again
+            state.flat = None;
+        }
     }
 
     /// Steps back one edit.
@@ -1220,7 +1242,8 @@ impl MobileSession {
                     .map(|entry| Arc::clone(&entry.3))
                     .unwrap_or_default()
             } else {
-                let clips = Arc::new(monitor_clips(&state.session, &settings));
+                let live = state.live.then_some(&context.monitor);
+                let clips = Arc::new(monitor_clips_with(&state.session, &settings, live));
                 state.flat = Some((
                     revision,
                     settings.width,
@@ -1342,9 +1365,12 @@ impl MobileSession {
         let settings = state.session.settings();
         let (frame_w, frame_h) = (f64::from(settings.width), f64::from(settings.height));
         let time = seconds(time_us);
-        let titles: std::collections::HashMap<String, TitleBlock> = context
-            .titles
-            .clips(project, settings.width, settings.height)
+        let painted = if state.live {
+            context.titles.clips_live(project, settings.width, settings.height)
+        } else {
+            context.titles.clips(project, settings.width, settings.height)
+        };
+        let titles: std::collections::HashMap<String, TitleBlock> = painted
             .into_iter()
             .map(|title| (title.clip_id, (title.block, title.offset)))
             .collect();
@@ -2005,12 +2031,45 @@ fn write_png(path: &std::path::Path, picture: &crate::Picture) -> Result<(), Mob
 
 /// The timeline flattened for the monitor, titles painted and rejoined.
 pub(crate) fn monitor_clips(session: &Session, settings: &DocumentSettings) -> Vec<ExportClip> {
+    monitor_clips_with(session, settings, None)
+}
+
+/// [`monitor_clips`]; with `live`, a drag's titles painted in memory and handed
+/// to that monitor. Only for the preview: their paths name no file.
+fn monitor_clips_with(
+    session: &Session,
+    settings: &DocumentSettings,
+    live: Option<&concat_host::preview::Monitor>,
+) -> Vec<ExportClip> {
+    // The monitor holds only 24 pictures from memory (the pool's STILLS_HELD): past
+    // that a title would go missing, so a crowded timeline stays on files.
+    let painted = session
+        .project()
+        .active()
+        .clips
+        .iter()
+        .filter(|clip| {
+            matches!(
+                clip.kind,
+                concat_project::model::ClipKind::Text | concat_project::model::ClipKind::Shape
+            )
+        })
+        .count();
+    let live = live.filter(|_| painted <= 20);
     let mut clips = session.flattened_clips();
     if let Ok(context) = context() {
-        for title in context
-            .titles
-            .clips(session.project(), settings.width, settings.height)
-        {
+        let titles = match live {
+            Some(_) => context
+                .titles
+                .clips_live(session.project(), settings.width, settings.height),
+            None => context
+                .titles
+                .clips(session.project(), settings.width, settings.height),
+        };
+        for title in titles {
+            if let (Some(monitor), Some(frame)) = (live, &title.frame) {
+                monitor.hold_still(std::path::Path::new(&title.clip.path), Arc::clone(frame));
+            }
             clips.push(title.clip);
         }
     }
