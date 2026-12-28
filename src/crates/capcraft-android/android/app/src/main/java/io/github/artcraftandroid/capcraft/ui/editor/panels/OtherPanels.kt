@@ -601,10 +601,10 @@ private fun WordOptions(vm: EditorViewModel, clipId: String, gradient: Boolean) 
         }
         if (gradient) {
             listOf(
-                Knob("speed", "Speed", 0f..3f, 1f),
-                Knob("soft", "Fade softness", 0.01f..0.5f, 0.15f),
-                Knob("tint", "Strength", 0f..1f, 1f),
-                Knob("spread", "Spread", 0.1f..2f, 0.5f),
+                WordKnob("speed", "Speed", 0f..3f, 1f),
+                WordKnob("soft", "Fade softness", 0.01f..0.5f, 0.15f),
+                WordKnob("tint", "Strength", 0f..1f, 1f),
+                WordKnob("spread", "Spread", 0.1f..2f, 0.5f),
             ).forEach { knob ->
                 var value by remember(clipId, version) { mutableFloatStateOf(params.optDouble(knob.key, knob.start.toDouble()).toFloat()) }
                 ValueSlider(value, knob.range, { "%.2f".format(it) }, { value = it }, { set(mapOf(knob.key to value.toDouble())) }, title = knob.title)
@@ -618,7 +618,7 @@ private fun WordOptions(vm: EditorViewModel, clipId: String, gradient: Boolean) 
     }
 }
 
-private class Knob(val key: String, val title: String, val range: ClosedFloatingPointRange<Float>, val start: Float)
+private class WordKnob(val key: String, val title: String, val range: ClosedFloatingPointRange<Float>, val start: Float)
 
 private val WORD_COLOURS = listOf(0x00E5FFL, 0x3D5BFFL, 0xE040FBL, 0xFFD60AL, 0xFF7A1AL, 0xFF2D55L, 0x34C759L, 0xFFFFFFL)
 
