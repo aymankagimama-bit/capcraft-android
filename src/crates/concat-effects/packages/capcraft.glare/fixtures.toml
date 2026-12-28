@@ -1,0 +1,35 @@
+# Colours in the working space: linear light, 1.0 the white of an SDR
+# picture. A cut from one colour to another, and its middle pixel: at the
+# start of the cut the outgoing colour with a touch of amber over it, late
+# in the cut the incoming one with the glare still burning off it, and with
+# the strength at nothing the plain incoming colour.
+
+[[probe]]
+name = "default, the start of the cut"
+input = [0.8, 0.5, 0.3, 1]
+to = [0.05, 0.15, 0.4, 1]
+progress = 0.0
+expect = [0.8072, 0.4834, 0.2434, 1]
+
+[[probe]]
+name = "default, late in the cut"
+input = [0.8, 0.5, 0.3, 1]
+to = [0.05, 0.15, 0.4, 1]
+progress = 0.6
+expect = [0.9414, 0.6051, 0.1498, 1]
+
+[[probe]]
+name = "minimum, late in the cut"
+at = "min"
+input = [0.8, 0.5, 0.3, 1]
+to = [0.05, 0.15, 0.4, 1]
+progress = 0.6
+expect = [0.05, 0.15, 0.4, 1]
+
+[[probe]]
+name = "maximum, late in the cut"
+at = "max"
+input = [0.8, 0.5, 0.3, 1]
+to = [0.05, 0.15, 0.4, 1]
+progress = 0.6
+expect = [0.9414, 0.6051, 0.1498, 1]

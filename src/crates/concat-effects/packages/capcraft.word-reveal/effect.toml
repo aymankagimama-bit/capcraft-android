@@ -36,14 +36,80 @@ step = 0.1
 unit = "s"
 
 # 0: the words appear one by one. 1: all there, lit one by one.
+# 2: M2R, words fading in one by one in a moving gradient.
 [[param]]
 key = "karaoke"
 label = "Karaoke"
 type = "int"
 min = 0
-max = 1
+max = 2
 default = 0
 step = 1
+
+[[param]]
+key = "c1"
+label = "Gradient 1"
+type = "color"
+min = 0
+max = 4294967295
+default = 15073279
+
+[[param]]
+key = "c2"
+label = "Gradient 2"
+type = "color"
+min = 0
+max = 4294967295
+default = 1029439487
+
+[[param]]
+key = "c3"
+label = "Gradient 3"
+type = "color"
+min = 0
+max = 4294967295
+default = 3762355199
+
+[[param]]
+key = "speed"
+label = "Gradient speed"
+min = 0
+max = 3
+default = 1
+step = 0.05
+
+[[param]]
+key = "soft"
+label = "Fade softness"
+min = 0.01
+max = 0.5
+default = 0.15
+step = 0.05
+
+[[param]]
+key = "tint"
+label = "Gradient strength"
+min = 0
+max = 1
+default = 1
+step = 0.05
+
+[[param]]
+key = "spread"
+label = "Gradient spread"
+min = 0.1
+max = 2
+default = 0.5
+step = 0.05
+
+# The title's background plate, which the gradient leaves alone; clear when it has none.
+[[param]]
+key = "plate"
+label = "Plate"
+type = "color"
+min = 0
+max = 4294967295
+default = 0
 
 [wgsl]
 entry = "effect.wgsl"

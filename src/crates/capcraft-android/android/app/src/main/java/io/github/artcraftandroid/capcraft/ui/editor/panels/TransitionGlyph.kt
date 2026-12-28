@@ -33,10 +33,12 @@ private val FROM = Color(0xFF2EC4D6)
 private val TO = Color(0xFFE5487A)
 
 /** How a transition package moves, judged from its id, for drawing its tile. */
-private enum class Motion { Fade, Flash, Wipe, Clock, Iris, Push, Slide, Zoom, Spin, Cube, Glitch }
+private enum class Motion { Fade, Flash, Wipe, Clock, Iris, Push, PushRight, Slide, Zoom, Spin, Cube, Glitch }
 
 private fun motionOf(id: String): Motion = when {
-    "light-leak" in id || "burn" in id -> Motion.Flash
+    "light-leak" in id || "burn" in id || "glare" in id -> Motion.Flash
+    "slide-left" in id -> Motion.Push
+    "slide-right" in id -> Motion.PushRight
     "dissolve" in id -> Motion.Fade
     "clock" in id -> Motion.Clock
     "iris" in id || "shape" in id -> Motion.Iris
@@ -160,6 +162,12 @@ private fun DrawScope.draw(motion: Motion, t: Float, s: Sides) {
             mark(s, -w * t)
             to(s, x = w * (1f - t))
             mark(s, w * (1f - t))
+        }
+        Motion.PushRight -> {
+            from(s, x = w * t)
+            mark(s, w * t)
+            to(s, x = -w * (1f - t))
+            mark(s, -w * (1f - t))
         }
         Motion.Slide -> {
             from(s)

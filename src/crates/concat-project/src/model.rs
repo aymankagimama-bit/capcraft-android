@@ -2507,13 +2507,18 @@ impl Clip {
                 (a, b),
                 |x| ride.value_at(x, constant),
             );
+            // Android's animations mark their keys with this ease. A run that
+            // is all theirs keeps the mark through a cut, which would
+            // otherwise re-shape the eases either side of it.
+            let mark = KeyEase([0.42, 0.0001, 0.58, 1.0]);
+            let animated = keys.iter().all(|key| key.ease == mark);
             self.keys.retain(|key| key.property != property);
             self.keys
                 .extend(windowed.into_iter().map(|(at, value, ease)| ClipKey {
                     property,
                     at,
                     value,
-                    ease,
+                    ease: if animated { mark } else { ease },
                 }));
         }
         for link in self.filters.iter_mut().chain(self.video_effects.iter_mut()) {

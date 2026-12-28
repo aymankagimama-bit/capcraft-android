@@ -216,7 +216,9 @@ fun TextPanel(vm: EditorViewModel, clipId: String?, startTab: Int = 3) {
         style = next
         val target = id
         when {
-            target != null && caption && toAll -> {
+            // typing changes only this caption's own words, so the others are left alone: rewriting every
+            // caption on each letter made typing slow on a timeline with many captions
+            target != null && caption && toAll && gesture != "text-typing" -> {
                 // each keeps its own words; one step for them all
                 val batch = org.json.JSONArray()
                 vm.captions.forEach { other ->
@@ -226,11 +228,11 @@ fun TextPanel(vm: EditorViewModel, clipId: String?, startTab: Int = 3) {
                         val theirs = vm.clipJson(other)?.optJSONObject("text") ?: return@forEach
                         JSONObject(next.toString()).put("content", theirs.optString("content"))
                     }
-                    batch.put(JSONObject().put("op", "updateClip").put("clipId", other).put("patch", JSONObject().put("text", look)))
+                    batch.put(JSONObject().put("op", "updateClip").put("clipId", other).put("patch", textPatch(vm, other, look)))
                 }
                 vm.command(JSONObject().put("op", "batch").put("commands", batch), gesture)
             }
-            target != null -> vm.patch(target, JSONObject().put("text", next), gesture)
+            target != null -> vm.patch(target, textPatch(vm, target, next), gesture)
             creating -> pending = next
             next.optString("content").isNotBlank() -> {
                 creating = true
@@ -1133,6 +1135,25 @@ private const val OUTLINE = "capcraft.text-outline"
 
 /** The letters bent first, then lined, lit and shadowed. */
 private val STYLE_ORDER = listOf(WORDS, CURVE, OUTLINE, GLOW, SHADOW)
+
+/** The title's background as a packed colour for the word gradient to leave alone; 0 for none. */
+internal fun plateColour(text: JSONObject?): Double {
+    val hex = text?.optString("background").orEmpty()
+    return if (hex.isBlank()) 0.0 else packedColour(hex.take(7))
+}
+
+/** A patch putting [text] on the title [clipId], with the word gradient told of its plate. */
+private fun textPatch(vm: EditorViewModel, clipId: String, text: JSONObject): JSONObject {
+    val patch = JSONObject().put("text", text)
+    val chain = vm.clipJson(clipId)?.optJSONArray("videoEffects") ?: return patch
+    for (i in 0 until chain.length()) {
+        val link = chain.getJSONObject(i)
+        if (link.optString("id") != WORDS) continue
+        link.put("params", (link.optJSONObject("params") ?: JSONObject()).put("plate", plateColour(text)))
+        patch.put("videoEffects", chain)
+    }
+    return patch
+}
 
 /** The params on the title's [pkg] link, or null when it has none. */
 private fun styleParams(vm: EditorViewModel, clipId: String?, pkg: String): JSONObject? {

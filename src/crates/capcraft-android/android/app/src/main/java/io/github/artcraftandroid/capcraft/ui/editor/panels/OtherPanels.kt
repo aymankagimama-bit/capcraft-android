@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -59,6 +60,7 @@ import io.github.artcraftandroid.capcraft.ui.Palette
 import io.github.artcraftandroid.capcraft.ui.Type
 import io.github.artcraftandroid.capcraft.ui.editor.EditorViewModel
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 import org.json.JSONArray
@@ -185,11 +187,41 @@ private val LOOP = COMBO.filter { it.name != "Drift" } + listOf(
 /** The package that brings a title's words in one by one, or lights them one by one. */
 private const val WORDS = "capcraft.word-reveal"
 
+/**
+ * The package that draws Zoom 1: the rush in from a deep zoom and its radial streaks are one shader,
+ * timed to the clip's first frame, so a plain run of keys cannot ride it - they would stop and start
+ * at every key where the shader's curve does not.
+ */
+private const val ZOOM1 = "capcraft.zoom-1"
+
+/** How deep Zoom 1 starts, as a percent over the clip's own size, at full strength. */
+private const val ZOOM1_DEPTH = 133.0
+
+/** Ins the package on the clip's chain does: no keys of their own, as the words have none. */
+private val SHADER_INS = listOf(
+    Anim("Zoom 1", "Basic") { _ -> emptyList() },
+)
+private val SHADER_NAMES = SHADER_INS.map { it.name }.toSet()
+
+/** What a tile shows of a preset that has no keys: the motion the package makes, as keys. */
+private val SHADER_PREVIEW: Map<String, (Base) -> List<Triple<String, Double, Double>>> = mapOf(
+    // ease-out cubic from a deep zoom, the curve measured off the reference
+    "Zoom 1" to { b ->
+        (0..8).map { i ->
+            val u = i / 8.0
+            Triple("scale", u, b.scale * (1.0 + ZOOM1_DEPTH / 100.0 * (1.0 - u) * (1.0 - u) * (1.0 - u)))
+        }
+    },
+)
+
 /** A title's word by word ins: no keys of their own, the package on its chain does them. */
 private val WORD_INS = listOf(
     Anim("Typewriter", "Words") { _ -> emptyList() },
     Anim("Karaoke", "Words") { _ -> emptyList() },
+    Anim("M²R Gradient", "Words") { _ -> emptyList() },
 )
+/** Ease in and out, a hair off the usual, so an animation's keys can be told from hand-set ones. */
+private val ANIM_EASE = listOf(0.42, 0.0001, 0.58, 1.0)
 private val WORD_NAMES = WORD_INS.map { it.name }.toSet()
 
 /** Whether [clipId] is a title or sticker, which loop where a picture has combos. */
@@ -199,7 +231,7 @@ private fun loops(vm: EditorViewModel, clipId: String) = vm.rowOf(clipId)?.kind 
 private const val ANIMATIONS = "capcraftAnimations"
 
 /** A chosen animation: the preset's name and how long it runs. */
-private data class Chosen(val name: String, val seconds: Float)
+private data class Chosen(val name: String, val seconds: Float, val strength: Float = 1f)
 
 /**
  * In, out and combo animations, made from the clip's own keys. An in and an out can be on a clip
@@ -290,7 +322,7 @@ fun AnimationChoices(vm: EditorViewModel, clipId: String, fixedTab: Int? = null,
         runCatching { vm.session?.extra(ANIMATIONS)?.takeIf { it.isNotBlank() }?.let { JSONObject(it).optJSONObject(clip.id) } }.getOrNull()
     }
 
-    fun read(part: String) = stored?.optJSONObject(part)?.let { Chosen(it.optString("name"), it.optDouble("seconds", 0.5).toFloat()) }
+    fun read(part: String) = stored?.optJSONObject(part)?.let { Chosen(it.optString("name"), it.optDouble("seconds", 0.5).toFloat(), it.optDouble("strength", 1.0).toFloat()) }
     var inAnim by remember(clip.id) { mutableStateOf(read("in")) }
     var outAnim by remember(clip.id) { mutableStateOf(read("out")) }
     var comboAnim by remember(clip.id) { mutableStateOf(read("combo")) }
@@ -304,63 +336,120 @@ fun AnimationChoices(vm: EditorViewModel, clipId: String, fixedTab: Int? = null,
             json.optDouble("rotation", 0.0), json.optDouble("opacity", 1.0),
         )
         val batch = JSONArray()
-        for (p in listOf("opacity", "scale", "offsetX", "offsetY", "rotation")) {
-            batch.put(JSONObject().put("op", "clearClipKeys").put("clipId", clip.id).put("property", p))
+        fun plan(inP: Chosen?, outP: Chosen?, comboP: Chosen?, loopP: Chosen?): List<Triple<String, Double, Double>> {
+            val out = ArrayList<Triple<String, Double, Double>>()
+            fun lay(anim: Anim, from: Double, span: Double, strength: Float) {
+                // how far each key strays from the clip's resting value, times the strength
+                fun shaped(property: String, value: Double): Double {
+                    val rest = when (property) { "scale" -> base.scale; "offsetX" -> base.x; "offsetY" -> base.y; "rotation" -> base.rotation; else -> return value }
+                    val v = rest + (value - rest) * strength
+                    return if (property == "scale") v.coerceAtLeast(0.0) else v
+                }
+                anim.keys(base).forEach { (property, at, value) ->
+                    // held as the engine will hold it, so it can be recognised later
+                    val v = shaped(property, value)
+                    val held = when (property) { "scale" -> v.coerceAtLeast(0.05); "opacity" -> v.coerceIn(0.0, 1.0); else -> v }
+                    out.add(Triple(property, (from + at * span).coerceIn(0.0, 1.0), held))
+                }
+            }
+            val combo = comboP?.let { c -> COMBO.firstOrNull { it.name == c.name } }
+            val loop = loopP?.let { c -> LOOP.firstOrNull { it.name == c.name } }
+            if (loop != null) {
+                // round after round for the clip's length, each as long as the speed says
+                val rounds = (maxSeconds / loopP!!.seconds.coerceAtLeast(0.1f)).roundToInt().coerceIn(1, 60)
+                for (i in 0 until rounds) lay(loop, i.toDouble() / rounds, 1.0 / rounds, loopP!!.strength)
+            } else if (combo != null) {
+                lay(combo, 0.0, 1.0, comboP!!.strength)
+            } else {
+                var spanIn = inP?.let { it.seconds / maxSeconds }?.toDouble() ?: 0.0
+                var spanOut = outP?.let { it.seconds / maxSeconds }?.toDouble() ?: 0.0
+                // an in and an out that would overlap share the clip
+                if (spanIn + spanOut > 1.0) {
+                    val k = 1.0 / (spanIn + spanOut)
+                    spanIn *= k
+                    spanOut *= k
+                }
+                inP?.let { c -> (IN + SHADER_INS + WORD_INS).firstOrNull { it.name == c.name } }?.let { lay(it, 0.0, spanIn.coerceAtLeast(0.01), inP!!.strength) }
+                outP?.let { c -> OUT.firstOrNull { it.name == c.name } }?.let { lay(it, 1.0 - spanOut, spanOut.coerceAtLeast(0.01), outP!!.strength) }
+            }
+            return out
         }
 
-        fun lay(anim: Anim, from: Double, span: Double) {
-            anim.keys(base).forEach { (property, at, value) ->
-                batch.put(
-                    JSONObject().put("op", "setClipKey").put("clipId", clip.id).put("property", property)
-                        .put("at", (from + at * span).coerceIn(0.0, 1.0)).put("value", value)
-                        .put("ease", JSONArray(listOf(0.42, 0.0, 0.58, 1.0))),
-                )
+        // Only the keys an animation laid are taken off; keys set by hand stay.
+        val old = runCatching { vm.session?.extra(ANIMATIONS)?.takeIf { it.isNotBlank() }?.let { JSONObject(it).optJSONObject(clip.id) } }.getOrNull()
+        fun chosen(part: String) = old?.optJSONObject(part)?.let { Chosen(it.optString("name"), it.optDouble("seconds", 0.5).toFloat(), it.optDouble("strength", 1.0).toFloat()) }
+        val record = old?.optJSONArray("keys")
+        // a project saved before the record was kept: work out what its choices laid
+        val laid = if (record != null) {
+            (0 until record.length()).map { record.getJSONObject(it).let { k -> Triple(k.getString("property"), k.getDouble("at"), k.getDouble("value")) } }
+        } else if (old != null) {
+            plan(chosen("in"), chosen("out"), chosen("combo"), chosen("loop"))
+        } else {
+            emptyList()
+        }
+        val byHand = ArrayList<Pair<String, Double>>()
+        val present = json.optJSONArray("keys") ?: JSONArray()
+        for (i in 0 until present.length()) {
+            val k = present.getJSONObject(i)
+            val property = k.getString("property")
+            val at = k.getDouble("at")
+            val marked = k.optJSONArray("ease")?.let { e -> e.length() == 4 && ANIM_EASE.indices.all { abs(e.optDouble(it) - ANIM_EASE[it]) < 1e-6 } } == true
+            val ours = marked || laid.any { it.first == property && abs(it.second - at) < 0.002 && abs(it.third - k.getDouble("value")) < 0.001 }
+            if (marked) batch.put(JSONObject().put("op", "clearClipKey").put("clipId", clip.id).put("property", property).put("at", at))
+            if (!ours) byHand.add(property to at)
+        }
+        // every recorded key goes, also one a quick second tap has not seen land yet
+        laid.forEach { (property, at, _) ->
+            if (byHand.none { it.first == property && abs(it.second - at) < 0.002 }) {
+                batch.put(JSONObject().put("op", "clearClipKey").put("clipId", clip.id).put("property", property).put("at", at))
             }
         }
-        val combo = comboAnim?.let { c -> COMBO.firstOrNull { it.name == c.name } }
-        val loop = loopAnim?.let { c -> LOOP.firstOrNull { it.name == c.name } }
-        if (loop != null) {
-            // round after round for the clip's length, each as long as the speed says
-            val rounds = (maxSeconds / loopAnim!!.seconds.coerceAtLeast(0.1f)).roundToInt().coerceIn(1, 60)
-            for (i in 0 until rounds) lay(loop, i.toDouble() / rounds, 1.0 / rounds)
-        } else if (combo != null) {
-            lay(combo, 0.0, 1.0)
-        } else {
-            var spanIn = inAnim?.let { it.seconds / maxSeconds }?.toDouble() ?: 0.0
-            var spanOut = outAnim?.let { it.seconds / maxSeconds }?.toDouble() ?: 0.0
-            // an in and an out that would overlap share the clip
-            if (spanIn + spanOut > 1.0) {
-                val k = 1.0 / (spanIn + spanOut)
-                spanIn *= k
-                spanOut *= k
+        val added = JSONArray()
+        plan(inAnim, outAnim, comboAnim, loopAnim).forEach { (property, at, value) ->
+            // a key set by hand at the same spot wins
+            if (byHand.none { it.first == property && abs(it.second - at) < 0.002 }) {
+                batch.put(
+                    JSONObject().put("op", "setClipKey").put("clipId", clip.id).put("property", property)
+                        .put("at", at).put("value", value).put("ease", JSONArray(ANIM_EASE)),
+                )
+                added.put(JSONObject().put("property", property).put("at", at).put("value", value))
             }
-            inAnim?.let { c -> (IN + WORD_INS).firstOrNull { it.name == c.name } }?.let { lay(it, 0.0, spanIn.coerceAtLeast(0.01)) }
-            outAnim?.let { c -> OUT.firstOrNull { it.name == c.name } }?.let { lay(it, 1.0 - spanOut, spanOut.coerceAtLeast(0.01)) }
         }
 
         // word by word: the package on the title's chain, over the In's length
         val words = inAnim?.name?.takeIf { it in WORD_NAMES }
         val chain = json.optJSONArray("videoEffects") ?: JSONArray()
         val hadWords = (0 until chain.length()).any { chain.getJSONObject(it).optString("id") == WORDS }
-        if (words != null || hadWords) {
+        // Zoom 1: its package on the chain, over the In's length, and taken off again when it is not chosen
+        val rush = inAnim?.takeIf { it.name in SHADER_NAMES }
+        val hadRush = (0 until chain.length()).any { chain.getJSONObject(it).optString("id") == ZOOM1 }
+        if (words != null || hadWords || rush != null || hadRush) {
             // first on the chain, before the title's glow, shadow and curve
             val next = JSONArray()
             if (words != null) {
-                val params = JSONObject().put("span", (inAnim!!.seconds * minOf(1f, maxSeconds / (inAnim!!.seconds + (outAnim?.seconds ?: 0f)).coerceAtLeast(0.01f))).toDouble()).put("karaoke", if (words == "Karaoke") 1 else 0)
+                val params = (0 until chain.length()).map { chain.getJSONObject(it) }.firstOrNull { it.optString("id") == WORDS }?.optJSONObject("params") ?: JSONObject()
+                params.put("span", (inAnim!!.seconds * minOf(1f, maxSeconds / (inAnim!!.seconds + (outAnim?.seconds ?: 0f)).coerceAtLeast(0.01f))).toDouble()).put("karaoke", when (words) { "Karaoke" -> 1; "M²R Gradient" -> 2; else -> 0 })
+                params.put("plate", plateColour(json.optJSONObject("text")))
                 next.put(JSONObject().put("id", WORDS).put("params", params))
             }
-            for (i in 0 until chain.length()) chain.getJSONObject(i).let { if (it.optString("id") != WORDS) next.put(it) }
+            if (rush != null) {
+                val params = (0 until chain.length()).map { chain.getJSONObject(it) }.firstOrNull { it.optString("id") == ZOOM1 }?.optJSONObject("params") ?: JSONObject()
+                val seconds = rush.seconds * minOf(1f, maxSeconds / (rush.seconds + (outAnim?.seconds ?: 0f)).coerceAtLeast(0.01f))
+                params.put("span", seconds.toDouble().coerceIn(0.1, 3.0)).put("zoom", (ZOOM1_DEPTH * rush.strength).coerceIn(0.0, 300.0))
+                next.put(JSONObject().put("id", ZOOM1).put("params", params))
+            }
+            for (i in 0 until chain.length()) chain.getJSONObject(i).let { if (it.optString("id") != WORDS && it.optString("id") != ZOOM1) next.put(it) }
             batch.put(JSONObject().put("op", "updateClip").put("clipId", clip.id).put("patch", JSONObject().put("videoEffects", next)))
         }
 
         val all = runCatching { vm.session?.extra(ANIMATIONS)?.takeIf { it.isNotBlank() }?.let(::JSONObject) }.getOrNull() ?: JSONObject()
         val mine = JSONObject()
-        fun keep(part: String, c: Chosen?) = c?.let { mine.put(part, JSONObject().put("name", it.name).put("seconds", it.seconds.toDouble())) }
+        fun keep(part: String, c: Chosen?) = c?.let { mine.put(part, JSONObject().put("name", it.name).put("seconds", it.seconds.toDouble()).put("strength", it.strength.toDouble())) }
         keep("in", inAnim)
         keep("out", outAnim)
         keep("combo", comboAnim)
         keep("loop", loopAnim)
-        if (mine.length() == 0) all.remove(clip.id) else all.put(clip.id, mine)
+        if (mine.length() == 0) all.remove(clip.id) else all.put(clip.id, mine.put("keys", added))
         batch.put(JSONObject().put("op", "setTimelineExtra").put("key", ANIMATIONS).put("value", if (all.length() == 0) JSONObject.NULL else all))
         vm.edit { applyBatch(batch.toString()) }
     }
@@ -369,12 +458,15 @@ fun AnimationChoices(vm: EditorViewModel, clipId: String, fixedTab: Int? = null,
 
     fun choose(name: String?) {
         // the words take most of the clip, where an in takes half a second
-        val seconds = if (name in WORD_NAMES && current?.name !in WORD_NAMES) (maxSeconds * 0.8f).coerceAtLeast(0.1f) else current?.seconds ?: when {
+        // leaving a word animation, its long length is not handed to a plain one
+        val carried = current?.takeUnless { it.name in WORD_NAMES && name !in WORD_NAMES }?.seconds
+        val seconds = if (name in WORD_NAMES && current?.name !in WORD_NAMES) (maxSeconds * 0.8f).coerceAtLeast(0.1f) else carried ?: when {
             tab == 2 && looping -> min(1f, maxSeconds)
             tab == 2 -> maxSeconds
+            name in SHADER_NAMES -> min(0.4f, maxSeconds)
             else -> min(0.5f, maxSeconds)
         }
-        val next = name?.let { Chosen(it, seconds) }
+        val next = name?.let { Chosen(it, seconds, current?.strength ?: 1f) }
         when (tab) {
             0 -> { inAnim = next; if (next != null) { comboAnim = null; loopAnim = null } }
             1 -> { outAnim = next; if (next != null) { comboAnim = null; loopAnim = null } }
@@ -396,7 +488,7 @@ fun AnimationChoices(vm: EditorViewModel, clipId: String, fixedTab: Int? = null,
             AnimHeader(if (looping) "Loop" else "Combo", own, ownQuery, ownKept, onTab = { own = it; ownKept = false }, onQuery = { ownQuery = it }, onKept = { ownKept = true })
         }
         // word by word only for a title: a sticker loops like one but has no words
-        val shelf = when (tab) { 0 -> if (clip.kind == "text") IN + WORD_INS else IN; 1 -> OUT; else -> if (looping) LOOP else COMBO }
+        val shelf = when (tab) { 0 -> if (clip.kind == "text") IN + SHADER_INS + WORD_INS else IN + SHADER_INS; 1 -> OUT; else -> if (looping) LOOP else COMBO }
         val categories = remember(tab) { listOf("All") + shelf.map { it.category }.distinct() }
         var category by remember(tab) { mutableIntStateOf(0) }
         // the clip's own panel sorts them into kinds; a title's tab shows them all, as the reference's
@@ -440,6 +532,9 @@ fun AnimationChoices(vm: EditorViewModel, clipId: String, fixedTab: Int? = null,
                 }
             }
         }
+        if (tab == 0 && (current?.name == "Karaoke" || current?.name == "M²R Gradient")) {
+            WordOptions(vm, clip.id, gradient = current.name == "M²R Gradient")
+        }
         if (current != null) {
             var length by remember(clip.id, tab) { mutableFloatStateOf(current.seconds.coerceIn(0.1f, maxSeconds)) }
             // a loop's pace is one round's length, from quick to slow
@@ -455,9 +550,84 @@ fun AnimationChoices(vm: EditorViewModel, clipId: String, fixedTab: Int? = null,
                 }
                 apply()
             }, title = if (loopTab) "Speed" else "Duration")
+            if (current.name !in WORD_NAMES) {
+                var strength by remember(clip.id, tab, current.name) { mutableFloatStateOf(current.strength) }
+                ValueSlider(strength, 0.2f..2f, { "%.0f%%".format(it * 100) }, { strength = it }, {
+                    val next = current.copy(seconds = length, strength = strength)
+                    when {
+                        tab == 0 -> inAnim = next
+                        tab == 1 -> outAnim = next
+                        loopTab -> loopAnim = next
+                        else -> comboAnim = next
+                    }
+                    apply()
+                }, title = "Strength")
+            }
         }
     }
 }
+
+/** The colours and knobs of the word by word animation on the title [clipId]. */
+@Composable
+private fun WordOptions(vm: EditorViewModel, clipId: String, gradient: Boolean) {
+    fun link(chain: JSONArray) = (0 until chain.length()).map { chain.getJSONObject(it) }.firstOrNull { it.optString("id") == WORDS }
+    // edits land off the main thread: read the knobs again when the timeline has changed
+    val version = vm.timeline?.revision
+    val params = remember(clipId, gradient, version) {
+        vm.clipJson(clipId)?.optJSONArray("videoEffects")?.let(::link)?.optJSONObject("params") ?: JSONObject()
+    }
+    fun set(values: Map<String, Double?>) {
+        val chain = vm.clipJson(clipId)?.optJSONArray("videoEffects") ?: return
+        val words = link(chain) ?: return
+        val next = words.optJSONObject("params") ?: JSONObject()
+        values.forEach { (key, value) -> if (value == null) next.remove(key) else next.put(key, value) }
+        words.put("params", next)
+        vm.patch(clipId, JSONObject().put("videoEffects", chain), null)
+    }
+    Column(Modifier.fillMaxWidth().height(180.dp).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+        val colours = if (gradient) listOf("c1" to "Colour 1", "c2" to "Colour 2", "c3" to "Colour 3") else listOf("color" to "Highlight")
+        colours.forEach { (key, title) ->
+            Text(title, style = Type.Small)
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                WORD_COLOURS.forEach { rgb ->
+                    val packed = ((rgb shl 8) or 0xFF).toDouble()
+                    Box(
+                        Modifier.size(30.dp).clip(CircleShape).background(Color(0xFF000000 or rgb))
+                            .border(2.dp, if (params.optDouble(key, WORD_COLOUR_DEFAULTS[key] ?: Double.NaN) == packed) Palette.Text else Color.Transparent, CircleShape)
+                            .clickable { set(mapOf(key to packed)) },
+                    )
+                }
+            }
+        }
+        if (gradient) {
+            listOf(
+                Knob("speed", "Speed", 0f..3f, 1f),
+                Knob("soft", "Fade softness", 0.01f..0.5f, 0.15f),
+                Knob("tint", "Strength", 0f..1f, 1f),
+                Knob("spread", "Spread", 0.1f..2f, 0.5f),
+            ).forEach { knob ->
+                var value by remember(clipId, version) { mutableFloatStateOf(params.optDouble(knob.key, knob.start.toDouble()).toFloat()) }
+                ValueSlider(value, knob.range, { "%.2f".format(it) }, { value = it }, { set(mapOf(knob.key to value.toDouble())) }, title = knob.title)
+            }
+        }
+        Text(
+            "Reset",
+            style = Type.Small.copy(color = Palette.Text),
+            modifier = Modifier.clickable { set(listOf("color", "c1", "c2", "c3", "speed", "soft", "tint", "spread").associateWith { null }) }.padding(vertical = 10.dp),
+        )
+    }
+}
+
+private class Knob(val key: String, val title: String, val range: ClosedFloatingPointRange<Float>, val start: Float)
+
+private val WORD_COLOURS = listOf(0x00E5FFL, 0x3D5BFFL, 0xE040FBL, 0xFFD60AL, 0xFF7A1AL, 0xFF2D55L, 0x34C759L, 0xFFFFFFL)
+
+/** The colours effect.toml starts the gradient on, so a clip not yet touched shows them chosen. */
+private val WORD_COLOUR_DEFAULTS = mapOf(
+    "c1" to ((0x00E5FFL shl 8) or 0xFF).toDouble(),
+    "c2" to ((0x3D5BFFL shl 8) or 0xFF).toDouble(),
+    "c3" to ((0xE040FBL shl 8) or 0xFF).toDouble(),
+)
 
 /**
  * A tile's picture of a preset: the clip's own frame filling the tile and doing what the preset
@@ -491,7 +661,7 @@ private fun AnimGlyph(
     } else {
         0.45f
     }
-    val keys = remember(anim) { anim.keys(Base(1.0, 0.0, 0.0, 0.0, 1.0)) }
+    val keys = remember(anim) { (SHADER_PREVIEW[anim.name] ?: anim.keys)(Base(1.0, 0.0, 0.0, 0.0, 1.0)) }
 
     fun at(property: String, fallback: Double): Double {
         val run = keys.filter { it.first == property }.sortedBy { it.second }

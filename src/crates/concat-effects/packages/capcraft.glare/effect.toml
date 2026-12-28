@@ -1,0 +1,32 @@
+format = 2
+
+# CapCraft's glare. Written for CapCraft for Android (AGPL-3.0-or-later).
+# Its light was measured off a reference cut frame by frame: how warm the
+# picture runs, how hot the white peak is and where in the cut it falls.
+
+[effect]
+id = "capcraft.glare"
+name = "Glare"
+version = 1
+kind = "transition"
+category = "Light"
+order = 17
+description = "A warm amber glare floods the frame, burns to white at the cut and gutters out, flickering as it goes."
+
+[[param]]
+key = "strength"
+label = "Strength"
+min = 0
+max = 100
+default = 100
+step = 1
+unit = "%"
+
+[transition]
+entry = "effect.wgsl"
+xfade = "fadewhite"
+fallback = "cross-fade"
+
+# The white peak is at the middle of the cut, where the shots change over.
+[card]
+progress = 0.5

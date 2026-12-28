@@ -1,0 +1,50 @@
+format = 2
+
+# CapCraft's chrome border: a metallic ring round any overlay's own alpha,
+# banded light to dark the way a polished edge catches the sky and the
+# ground, tinted by a chosen colour for gold, rose or any other metal.
+# Written for CapCraft for Android (AGPL-3.0-or-later).
+
+[effect]
+id = "capcraft.border-chrome"
+name = "Chrome Border"
+version = 1
+kind = "effect"
+category = "Shadow & Border"
+order = 3
+intensity = "width"
+description = "A polished metal ring round any overlay, banded light to dark and tinted any colour."
+
+[[param]]
+key = "width"
+label = "Width"
+type = "int"
+min = 0
+max = 100
+default = 35
+step = 1
+unit = "%"
+
+# Where the brightest band of the sheen sits, top to bottom of the frame.
+[[param]]
+key = "shine"
+label = "Shine position"
+type = "int"
+min = 0
+max = 100
+default = 30
+step = 1
+unit = "%"
+
+# White, fully opaque: a plain steel. A colour tints the metal.
+[[param]]
+key = "tint"
+label = "Tint"
+type = "color"
+min = 0
+max = 4294967295
+default = 4294967295
+
+[wgsl]
+entry = "effect.wgsl"
+space = "display"

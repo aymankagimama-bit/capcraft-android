@@ -1,0 +1,28 @@
+format = 2
+
+# CapCraft's slide right. Written for CapCraft for Android (AGPL-3.0-or-later).
+# The move was measured off a reference cut frame by frame: its pace, its
+# blur and the gap the frame crosses between the two shots.
+
+[effect]
+id = "capcraft.slide-right"
+name = "Slide Right"
+version = 1
+kind = "transition"
+category = "Slide"
+order = 7
+description = "The outgoing shot slides off to the right and the incoming one slides in from the left, smeared with motion blur at the fastest."
+
+[[param]]
+key = "blur"
+label = "Motion blur"
+min = 0
+max = 100
+default = 80
+step = 1
+unit = "%"
+
+[transition]
+entry = "effect.wgsl"
+xfade = "slideright"
+fallback = "cross-fade"
